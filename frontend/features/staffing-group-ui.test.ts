@@ -1,0 +1,145 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { unregisterDraft } from "../core/draft";
+import type { StaffingGroupRule } from "../core/types";
+import {
+  buildStaffingGroupDraftsFromForm,
+  buildStaffingGroupDraftsFromRules,
+  expandStaffingGroupDraftState,
+  StaffingFeature
+} from "./staffing";
+
+const root = process.cwd();
+const staffingTemplate = readFileSync(
+  join(root, "shift_planner", "templates", "partials", "staffing.html"),
+  "utf8"
+);
+const staffingFeature = readFileSync(
+  join(root, "frontend", "features", "staffing.ts"),
+  "utf8"
+);
+
+afterEach(() => {
+  unregisterDraft("staffing-groups");
+  document.body.innerHTML = "";
+});
+
+describe("staffing group add-style UI", () => {
+  it("uses add controls and removes priority controls from group rules", () => {
+    expect(staffingTemplate).toContain('id="staffing-group-add-shift-select"');
+    expect(staffingTemplate).toContain('id="staffing-group-add-weekday-select"');
+    expect(staffingTemplate).toContain('id="staffing-group-add-shift-list"');
+    expect(staffingTemplate).toContain('id="staffing-group-add-weekday-list"');
+    expect(staffingTemplate).toContain("勤務グループを追加");
+    expect(staffingTemplate).toContain("flex items-start gap-3 overflow-x-auto");
+    expect(staffingTemplate).not.toContain("lg:grid-cols-5");
+    expect(staffingTemplate).not.toContain("lg:grid-cols-2");
+    expect(staffingTemplate).not.toContain("mt-3 space-y-3");
+    expect(staffingTemplate.indexOf('id="staffing-group-add-name"')).toBeLessThan(
+      staffingTemplate.indexOf('id="staffing-group-add-shift-select"')
+    );
+    expect(staffingTemplate.indexOf('id="staffing-group-add-shift-select"')).toBeLessThan(
+      staffingTemplate.indexOf('id="staffing-group-add-weekday-select"')
+    );
+    expect(staffingTemplate.indexOf('id="staffing-group-add-weekday-select"')).toBeLessThan(
+      staffingTemplate.indexOf('id="staffing-group-add-min-count"')
+    );
+    expect(staffingTemplate.indexOf('id="staffing-group-add-min-count"')).toBeLessThan(
+      staffingTemplate.indexOf('id="staffing-group-add-active"')
+    );
+    expect(staffingTemplate.indexOf('id="staffing-group-add-active"')).toBeLessThan(
+      staffingTemplate.indexOf('id="staffing-group-add"')
+    );
+    expect(staffingTemplate).not.toContain("staffing-scope-filter");
+    expect(staffingTemplate).not.toContain("staffing-group-add-scope");
+    expect(staffingTemplate).not.toContain("<th>優先度</th>");
+    expect(staffingFeature).not.toContain('data-group-field="member_shift_type_ids"');
+    expect(staffingFeature).not.toContain('data-group-field="scope"');
+    expect(staffingFeature).not.toContain('multiple class="min-h-24"');
+    expect(staffingFeature).toContain("data-remove-group-shift");
+    expect(staffingFeature).toContain("data-remove-new-weekday");
+    expect(staffingFeature).toContain("対象勤務を1件以上追加してください。");
+    expect(staffingFeature).toContain("曜日を1件以上追加してください。");
+  });
+
+  it("adds weekday filtering for staffing groups", () => {
+    expect(staffingTemplate).toContain('id="staffing-weekday-filter"');
+    expect(staffingTemplate).toContain('<option value="0">月</option>');
+    expect(staffingTemplate).toContain('<option value="6">日</option>');
+    expect(staffingFeature).toContain("staffingWeekday");
+    expect(staffingFeature).toContain("item.weekdays.includes(Number(filters.staffingWeekday))");
+  });
+
+  it("keeps one weekday group form as one draft with multiple weekdays", () => {
+    let index = 0;
+    const groups = buildStaffingGroupDraftsFromForm(
+      {
+        name: "早出グループ",
+        memberShiftTypeIds: ["early", "late"],
+        weekdays: [3, 0],
+        minCount: 4,
+        active: true
+      },
+      () => `new:${++index}`
+    );
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].weekdays).toEqual([0, 3]);
+    expect(groups[0].name).toBe("早出グループ");
+    expect(groups[0].member_shift_type_ids).toEqual(["early", "late"]);
+  });
+
+  it("merges existing weekday rules for display and expands them for saving", () => {
+    const rules: StaffingGroupRule[] = [
+      {
+        id: "mon",
+        name: "早出グループ 月曜 4名以上",
+        member_shift_type_ids: ["early", "late"],
+        scope: "WEEKDAY",
+        weekday: 0,
+        target_date: null,
+        min_count: 4,
+        active: true
+      },
+      {
+        id: "thu",
+        name: "早出グループ 木曜 4名以上",
+        member_shift_type_ids: ["late", "early"],
+        scope: "WEEKDAY",
+        weekday: 3,
+        target_date: null,
+        min_count: 4,
+        active: true
+      }
+    ];
+
+    const state = buildStaffingGroupDraftsFromRules(rules);
+    expect(state.weekdayGroups).toHaveLength(1);
+    expect(state.weekdayGroups[0].name).toBe("早出グループ 4名以上");
+    expect(state.weekdayGroups[0].weekdays).toEqual([0, 3]);
+
+    const expanded = expandStaffingGroupDraftState(state).filter((item) => !item.deleted);
+    expect(expanded).toHaveLength(2);
+    expect(expanded.map((item) => item.id).sort()).toEqual(["mon", "thu"]);
+    expect(expanded.map((item) => item.weekday).sort()).toEqual([0, 3]);
+  });
+
+  it("does not throw when staffing group DOM is absent", () => {
+    document.body.innerHTML = "";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const feature = new StaffingFeature({
+        groupRules: () => [],
+        shifts: () => [],
+        onGroupRulesSaved: vi.fn()
+      });
+
+      expect(() => feature.initialize()).not.toThrow();
+      expect(() => feature.refresh([], [])).not.toThrow();
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

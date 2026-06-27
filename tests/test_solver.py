@@ -1,0 +1,2009 @@
+from __future__ import annotations
+
+from datetime import date
+
+from flask import Flask
+from sqlalchemy import select
+
+from shift_planner.db import get_session
+from shift_planner.domain import (
+    AssignmentSource,
+    EmploymentType,
+    Floor,
+    PeriodStatus,
+    RequestType,
+    RuleScope,
+    ShiftCategory,
+    SolverStatus,
+    VersionStatus,
+)
+from shift_planner.models import (
+    Assignment,
+    Employee,
+    EmployeeShiftAllowList,
+    EmployeePartNthWeekdayDefault,
+    EmployeePartWeeklyDefault,
+    EmployeeShiftBan,
+    EmployeeShiftCategoryBan,
+    EmployeeShiftCategorySequenceBan,
+    PeriodEmployeeSetting,
+    SchedulePeriod,
+    ScheduleVersion,
+    ShiftRequest,
+    ShiftType,
+    EmployeeWeekdayShiftCategoryBan,
+    StaffingGroupRule,
+    StaffingGroupRuleMember,
+    StaffingRule,
+)
+from shift_planner.services.precheck import precheck_context
+from shift_planner.services import solver as solver_service
+from shift_planner.services.scheduling_context import (
+    load_context,
+    part_replacement_additions,
+    part_replacement_requirements,
+)
+from shift_planner.services.request_staffing import request_only_staffing_minimums
+from shift_planner.services.solver import SolveResult, _eligible_shift, generate_schedule
+from shift_planner.services.validator import validate_assignment_map, validate_version
+
+
+def test_solver_exact_staffing_and_holiday(app: Flask, simple_period: str) -> None:
+    with app.app_context():
+        session = get_session()
+        for rule in session.scalars(select(StaffingRule)).all():
+            rule.required_count = 99
+        session.commit()
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        version_id = result["version"]["id"]
+        assert validate_version(version_id) == []
+        version = session.get(ScheduleVersion, version_id)
+        assert version is not None
+        assignments = session.scalars(
+            select(Assignment).where(Assignment.version_id == version_id)
+        ).all()
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        absence_shift = session.scalar(select(ShiftType).where(ShiftType.code == "ABSENCE"))
+        assert day_shift is not None
+        assert absence_shift is not None
+        assert all(assignment.shift_type_id != absence_shift.id for assignment in assignments)
+        for offset in range(31):
+            target = date(2026, 7, 16).fromordinal(date(2026, 7, 16).toordinal() + offset)
+            assert (
+                sum(
+                    assignment.target_date == target
+                    and assignment.shift_type_id == day_shift.id
+                    for assignment in assignments
+                )
+                == 1
+            )
+
+
+def test_generate_schedule_reports_performance_with_fixed_worker_count(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        result = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            save=False,
+            solver_worker_count=1,
+        )
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        performance = result["performance"]
+        assert performance["worker_count"] == 1
+        assert performance["variable_count"] > 0
+        assert performance["model_build_seconds"] >= 0
+        assert performance["solver_seconds"] >= 0
+        context = load_context(session, simple_period)
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_soft_staffing_groups_report_shortfalls_without_changing_normal_generation(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert day_shift is not None
+        group = StaffingGroupRule(
+            name="3階 入浴",
+            scope=RuleScope.DATE,
+            target_date=date(2026, 7, 16),
+            min_count=2,
+            active=True,
+        )
+        group.members = [StaffingGroupRuleMember(shift_type_id=day_shift.id)]
+        session.add(group)
+        session.commit()
+
+        hard_result = generate_schedule(simple_period, time_limit_seconds=20, save=False)
+        assert "assignments" not in hard_result
+
+        soft_result = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            save=False,
+            soft_staffing_groups=True,
+        )
+
+        assert "assignments" in soft_result
+        assert soft_result["staffing_group_shortfalls"] == [
+            {
+                "rule_id": group.id,
+                "group_name": "3階 入浴",
+                "target_date": "2026-07-16",
+                "required_count": 2,
+                "actual_count": 1,
+                "shortage_count": 1,
+                "member_shifts": [day_shift.symbol],
+            }
+        ]
+
+
+
+def test_extra_early_shift_type_replaces_extra_early_flag(app: Flask) -> None:
+    with app.app_context():
+        session = get_session()
+        free_early = session.scalar(select(ShiftType).where(ShiftType.code == "FREE_EARLY"))
+        extra_early = session.scalar(
+            select(ShiftType).where(ShiftType.code == "SHIFT_EXTRA_EARLY")
+        )
+        assert free_early is not None
+        assert extra_early is not None
+        free_early.requires_one_staffing = True
+        employee = Employee(
+            code="E99",
+            name="extra-early",
+            employment_type=EmploymentType.FULL_TIME,
+            primary_floor=Floor.COMMON,
+            can_extra_early=True,
+            extra_early_max=1,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(employee)
+        session.flush()
+        period = SchedulePeriod(
+            start_date=date(2026, 7, 16),
+            end_date=date(2026, 7, 16),
+            status=PeriodStatus.DRAFT,
+            default_max_consecutive_days=5,
+        )
+        session.add(period)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=period.id,
+                employee_id=employee.id,
+                holiday_target_units=2,
+                paid_leave_target_units=0,
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(period.id, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assignment = session.scalar(
+            select(Assignment).where(
+                Assignment.version_id == result["version"]["id"],
+                Assignment.employee_id == employee.id,
+                Assignment.target_date == date(2026, 7, 16),
+            )
+        )
+        assert assignment is not None
+        assert assignment.shift_type_id == extra_early.id
+        assert assignment.symbol_snapshot == "バ早"
+        assert assignment.is_extra_early is False
+        assert validate_version(result["version"]["id"]) == []
+
+
+def test_existing_version_hint_does_not_override_constraints(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        first = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in first
+
+        second = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            save=False,
+            solver_worker_count=1,
+        )
+
+        assert second["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        context = load_context(session, simple_period)
+        errors, _ = validate_assignment_map(context, second["assignments"])
+        assert errors == []
+
+
+def test_request_off_is_hard_constraint(app: Flask, simple_period: str) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 20),
+                request_type=RequestType.OFF,
+                source="TEST",
+            )
+        )
+        session.commit()
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in result
+        rest = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assignment = session.scalar(
+            select(Assignment).where(
+                Assignment.version_id == result["version"]["id"],
+                Assignment.employee_id == employee.id,
+                Assignment.target_date == date(2026, 7, 20),
+            )
+        )
+        assert assignment is not None
+        assert assignment.shift_type_id == rest.id
+
+
+def test_requested_three_consecutive_non_work_days_are_allowed(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        for target_date in [
+            date(2026, 7, 20),
+            date(2026, 7, 21),
+            date(2026, 7, 22),
+        ]:
+            session.add(
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    target_date=target_date,
+                    request_type=RequestType.OFF,
+                    source="TEST",
+                )
+            )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert validate_version(result["version"]["id"]) == []
+        rest = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assert rest is not None
+        for target_date in [
+            date(2026, 7, 20),
+            date(2026, 7, 21),
+            date(2026, 7, 22),
+        ]:
+            assignment = session.scalar(
+                select(Assignment).where(
+                    Assignment.version_id == result["version"]["id"],
+                    Assignment.employee_id == employee.id,
+                    Assignment.target_date == target_date,
+                )
+            )
+            assert assignment is not None
+            assert assignment.shift_type_id == rest.id
+
+
+def test_generated_non_work_does_not_extend_requested_two_day_rest_to_three(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        for target_date in [
+            date(2026, 7, 20),
+            date(2026, 7, 21),
+        ]:
+            session.add(
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    target_date=target_date,
+                    request_type=RequestType.OFF,
+                    source="TEST",
+                )
+            )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert validate_version(result["version"]["id"]) == []
+        rest = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assert rest is not None
+        for target_date in [date(2026, 7, 19), date(2026, 7, 22)]:
+            assignment = session.scalar(
+                select(Assignment).where(
+                    Assignment.version_id == result["version"]["id"],
+                    Assignment.employee_id == employee.id,
+                    Assignment.target_date == target_date,
+                )
+            )
+            assert assignment is not None
+            assert assignment.shift_type_id != rest.id
+
+
+def test_relief_stages_fall_back_to_feasibility_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, bool]] = []
+
+    def fake_solve_context(*args: object, **kwargs: object) -> SolveResult:
+        phase = int(kwargs["phase"])
+        optimize = bool(kwargs.get("optimize", True))
+        calls.append((phase, optimize))
+        if optimize:
+            return SolveResult(status=SolverStatus.UNKNOWN_TIMEOUT, phase=phase)
+        return SolveResult(
+            status=SolverStatus.FEASIBLE_TIMEOUT,
+            assignments={("employee", date(2026, 7, 16)): "shift"},
+            phase=phase,
+        )
+
+    monkeypatch.setattr(solver_service, "solve_context", fake_solve_context)
+
+    result = solver_service.solve_with_relief_stages(object(), time_limit_seconds=5)
+
+    assert result.status == SolverStatus.FEASIBLE_TIMEOUT
+    assert result.assignments
+    assert calls == [(1, True), (1, False)]
+
+
+def test_inactive_employee_request_is_preserved_but_ignored(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        request_row = ShiftRequest(
+            period_id=simple_period,
+            employee_id=employee.id,
+            target_date=date(2026, 7, 20),
+            request_type=RequestType.OFF,
+            source="TEST",
+        )
+        session.add(request_row)
+        employee.active = False
+        session.commit()
+
+        context = load_context(session, simple_period)
+
+        assert employee.id not in {item.id for item in context.employees}
+        assert (employee.id, date(2026, 7, 20)) not in context.requests
+        assert session.get(ShiftRequest, request_row.id) is not None
+
+
+def test_auto_half_rest_is_available_and_early_paid_stays_available(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        early_paid = session.scalar(select(ShiftType).where(ShiftType.code == "EARLY_PAID"))
+        early_rest = session.scalar(select(ShiftType).where(ShiftType.code == "EARLY_REST"))
+        assert employee is not None
+        assert early_paid is not None
+        assert early_rest is not None
+        context = load_context(session, simple_period)
+
+        assert _eligible_shift(
+            context,
+            employee,
+            date(2026, 7, 16),
+            early_paid,
+            1,
+            {},
+        )
+        assert _eligible_shift(
+            context,
+            employee,
+            date(2026, 7, 16),
+            early_rest,
+            1,
+            {},
+        )
+
+
+def test_floor_restriction_and_shift_ban_control_eligibility(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_3f = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        day_4f = session.scalar(select(ShiftType).where(ShiftType.code == "4_DAY"))
+        assert employee is not None
+        assert day_3f is not None
+        assert day_4f is not None
+
+        context = load_context(session, simple_period)
+        target_date = date(2026, 7, 16)
+        assert _eligible_shift(context, employee, target_date, day_3f, 1, {})
+        assert not _eligible_shift(context, employee, target_date, day_4f, 1, {})
+
+        employee.can_cross_floor_support = True
+        session.commit()
+        context = load_context(session, simple_period)
+        assert _eligible_shift(context, employee, target_date, day_4f, 3, {})
+        assert not _eligible_shift(
+            context,
+            employee,
+            target_date,
+            day_4f,
+            3,
+            {(employee.id, target_date): day_4f.id},
+        )
+
+        session.add(EmployeeShiftBan(employee_id=employee.id, shift_type_id=day_3f.id))
+        session.commit()
+        context = load_context(session, simple_period)
+        assert not _eligible_shift(context, employee, target_date, day_3f, 1, {})
+
+        session.add(EmployeeShiftCategoryBan(employee_id=employee.id, category=ShiftCategory.DAY))
+        session.commit()
+        context = load_context(session, simple_period)
+        assert not _eligible_shift(context, employee, target_date, day_4f, 3, {})
+        assert not _eligible_shift(
+            context,
+            employee,
+            target_date,
+            day_4f,
+            3,
+            {(employee.id, target_date): day_4f.id},
+        )
+
+
+def test_weekday_category_ban_controls_eligibility(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_3f = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert day_3f is not None
+
+        session.add(
+            EmployeeWeekdayShiftCategoryBan(
+                employee_id=employee.id,
+                nth=0,
+                weekday=date(2026, 7, 20).weekday(),
+                category=ShiftCategory.DAY,
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        assert not _eligible_shift(context, employee, date(2026, 7, 20), day_3f, 1, {})
+        assert _eligible_shift(context, employee, date(2026, 7, 21), day_3f, 1, {})
+
+
+def test_category_sequence_ban_is_enforced_by_solver(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        session.add(
+            EmployeeShiftCategorySequenceBan(
+                employee_id=employee.id,
+                preceding_category=ShiftCategory.DAY,
+                following_category=ShiftCategory.DAY,
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert validate_version(result["version"]["id"]) == []
+        assignments = session.scalars(
+            select(Assignment)
+            .where(
+                Assignment.version_id == result["version"]["id"],
+                Assignment.employee_id == employee.id,
+            )
+            .order_by(Assignment.target_date)
+        ).all()
+        shifts = {shift.id: shift for shift in session.scalars(select(ShiftType)).all()}
+        for previous, current in zip(assignments, assignments[1:], strict=False):
+            if current.target_date != previous.target_date.fromordinal(
+                previous.target_date.toordinal() + 1
+            ):
+                continue
+            assert not (
+                shifts[previous.shift_type_id].category == ShiftCategory.DAY
+                and shifts[current.shift_type_id].category == ShiftCategory.DAY
+            )
+
+
+def test_request_only_shift_requires_explicit_request(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        travel = ShiftType(
+            code="TRAVEL_REQUEST_ONLY",
+            name="出張",
+            symbol="出張",
+            category=ShiftCategory.TRAVEL,
+            floor=Floor.COMMON,
+            counts_as_work_day=True,
+            counts_toward_staffing=False,
+            request_only=True,
+        )
+        session.add(travel)
+        session.commit()
+
+        target_date = date(2026, 7, 16)
+        context = load_context(session, simple_period)
+        context_employee = next(item for item in context.employees if item.id == employee.id)
+        context_travel = context.shifts_by_id[travel.id]
+        assert not _eligible_shift(context, context_employee, target_date, context_travel, 1, {})
+
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=travel.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+        context = load_context(session, simple_period)
+        context_employee = next(item for item in context.employees if item.id == employee.id)
+        context_travel = context.shifts_by_id[travel.id]
+        assert _eligible_shift(context, context_employee, target_date, context_travel, 1, {})
+
+
+def test_full_time_request_day_default_allows_unrequested_generation(
+    app: Flask,
+) -> None:
+    with app.app_context():
+        session = get_session()
+        rest_shift = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        request_day = session.scalar(
+            select(ShiftType).where(ShiftType.code == "FULL_TIME_REQUEST_DAY")
+        )
+        assert rest_shift is not None
+        assert request_day is not None
+        employee = Employee(
+            code="REQUEST_DAY_DEFAULT",
+            name="○既定職員",
+            employment_type=EmploymentType.FULL_TIME,
+            primary_floor=Floor.COMMON,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        target_date = date(2026, 7, 16)
+        period = SchedulePeriod(
+            start_date=target_date,
+            end_date=target_date,
+            status=PeriodStatus.DRAFT,
+            default_max_consecutive_days=5,
+            default_holiday_target_units=0,
+        )
+        session.add_all([employee, period])
+        session.flush()
+        session.add_all(
+            [
+                PeriodEmployeeSetting(
+                    period_id=period.id,
+                    employee_id=employee.id,
+                    holiday_target_units=0,
+                    paid_leave_target_units=0,
+                ),
+                EmployeeShiftAllowList(
+                    employee_id=employee.id,
+                    shift_type_id=request_day.id,
+                ),
+            ]
+        )
+        session.commit()
+
+        context = load_context(session, period.id)
+        context_employee = context.employees[0]
+        context_request_day = context.shifts_by_id[request_day.id]
+        assert _eligible_shift(
+            context, context_employee, target_date, context_request_day, 1, {}
+        )
+
+        result = generate_schedule(period.id, time_limit_seconds=20, save=False)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert result["assignments"][(employee.id, target_date)] == request_day.id
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_part_time_request_day_default_still_requires_explicit_request(
+    app: Flask,
+) -> None:
+    with app.app_context():
+        session = get_session()
+        part_request_day = session.scalar(
+            select(ShiftType).where(ShiftType.code == "PART_TIME_REQUEST_DAY")
+        )
+        assert part_request_day is not None
+        employee = Employee(
+            code="PART_REQUEST_DAY_DEFAULT",
+            name="☆既定職員",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.COMMON,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        target_date = date(2026, 7, 16)
+        period = SchedulePeriod(
+            start_date=target_date,
+            end_date=target_date,
+            status=PeriodStatus.DRAFT,
+            default_max_consecutive_days=5,
+            default_holiday_target_units=0,
+        )
+        session.add_all([employee, period])
+        session.flush()
+        session.add_all(
+            [
+                PeriodEmployeeSetting(
+                    period_id=period.id,
+                    employee_id=employee.id,
+                    holiday_target_units=0,
+                    paid_leave_target_units=0,
+                ),
+                EmployeeShiftAllowList(
+                    employee_id=employee.id,
+                    shift_type_id=part_request_day.id,
+                ),
+            ]
+        )
+        session.commit()
+
+        context = load_context(session, period.id)
+        assert not _eligible_shift(
+            context,
+            context.employees[0],
+            target_date,
+            context.shifts_by_id[part_request_day.id],
+            1,
+            {},
+        )
+
+
+def test_requested_request_only_counted_shift_sets_staffing_minimum(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        requested_shift = ShiftType(
+            code="REQUEST_ONLY_COUNTED",
+            name="Request only counted",
+            symbol="F",
+            category=ShiftCategory.EARLY,
+            floor=Floor.COMMON,
+            counts_as_work_day=True,
+            counts_toward_staffing=True,
+            request_only=True,
+            allow_without_staffing_rule=False,
+        )
+        session.add(requested_shift)
+        session.flush()
+        setting = session.scalar(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period,
+                PeriodEmployeeSetting.employee_id == employee.id,
+            )
+        )
+        assert setting is not None
+        setting.holiday_target_units -= 2
+        target_date = date(2026, 7, 16)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=requested_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20, save=False)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert result["assignments"][(employee.id, target_date)] == requested_shift.id
+
+
+def test_uncounted_request_only_shift_does_not_set_staffing_minimum(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        requested_shift = ShiftType(
+            code="CUSTOM_UNCOUNTED_REQUEST_DAY",
+            name="正社員希望日勤",
+            symbol="○",
+            category=ShiftCategory.DAY,
+            floor=Floor.COMMON,
+            counts_as_work_day=True,
+            counts_toward_staffing=False,
+            request_only=True,
+            allow_without_staffing_rule=False,
+        )
+        session.add(requested_shift)
+        session.flush()
+        target_date = date(2026, 7, 16)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=requested_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+
+        assert request_only_staffing_minimums(context) == {}
+
+
+def test_employee_excluded_from_staffing_count_does_not_satisfy_exact_staffing(
+    app: Flask,
+) -> None:
+    with app.app_context():
+        session = get_session()
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert day_shift is not None
+        day_shift.requires_one_staffing = True
+        excluded_employee = Employee(
+            code="EXCLUDED_COUNT",
+            name="人数除外",
+            employment_type=EmploymentType.FULL_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+            excluded_from_staffing_count=True,
+        )
+        countable_employee = Employee(
+            code="COUNTABLE",
+            name="人数対象",
+            employment_type=EmploymentType.FULL_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add_all([excluded_employee, countable_employee])
+        session.flush()
+        target_date = date(2026, 7, 16)
+        period = SchedulePeriod(
+            start_date=target_date,
+            end_date=target_date,
+            status=PeriodStatus.DRAFT,
+            default_max_consecutive_days=5,
+        )
+        session.add(period)
+        session.flush()
+        session.add_all(
+            [
+                PeriodEmployeeSetting(
+                    period_id=period.id,
+                    employee_id=excluded_employee.id,
+                    holiday_target_units=0,
+                    paid_leave_target_units=0,
+                ),
+                PeriodEmployeeSetting(
+                    period_id=period.id,
+                    employee_id=countable_employee.id,
+                    holiday_target_units=0,
+                    paid_leave_target_units=0,
+                ),
+            ]
+        )
+        session.add(
+            ShiftRequest(
+                period_id=period.id,
+                employee_id=excluded_employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=day_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(period.id, time_limit_seconds=20, save=False)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert result["assignments"][(excluded_employee.id, target_date)] == day_shift.id
+        context = load_context(session, period.id)
+        employees_by_id = {item.id: item for item in context.employees}
+        countable_day_assignments = [
+            employee_id
+            for (employee_id, assignment_date), shift_id in result["assignments"].items()
+            if assignment_date == target_date
+            and shift_id == day_shift.id
+            and not employees_by_id[employee_id].excluded_from_staffing_count
+        ]
+        assert len(countable_day_assignments) == 1
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_employee_excluded_from_staffing_count_does_not_satisfy_staffing_group(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        rest_shift = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assert employee is not None
+        assert day_shift is not None
+        assert rest_shift is not None
+        employee.excluded_from_staffing_count = True
+        group_date = date(2026, 7, 16)
+        group = StaffingGroupRule(
+            name="カウント除外検証",
+            scope=RuleScope.DATE,
+            target_date=group_date,
+            min_count=1,
+            active=True,
+        )
+        group.members = [StaffingGroupRuleMember(shift_type_id=day_shift.id)]
+        session.add(group)
+        session.commit()
+        context = load_context(session, simple_period)
+        assignment_map = {
+            (context_employee.id, target_date): rest_shift.id
+            for context_employee in context.employees
+            for target_date in context.dates
+            if context_employee.is_available(target_date)
+        }
+        assignment_map[(employee.id, group_date)] = day_shift.id
+
+        errors, _ = validate_assignment_map(context, assignment_map)
+
+        assert any("カウント除外検証" in message for message in errors)
+
+
+def test_part_time_only_shift_rejects_full_time_even_with_request(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        part_shift = ShiftType(
+            code="PART_ONLY_VALIDATION",
+            name="パート限定",
+            symbol="③",
+            category=ShiftCategory.DAY,
+            floor=Floor.FLOOR_3,
+            counts_toward_staffing=False,
+            request_only=True,
+            part_time_only=True,
+        )
+        session.add(part_shift)
+        session.flush()
+        target_date = date(2026, 7, 16)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        context_employee = next(item for item in context.employees if item.id == employee.id)
+        context_shift = context.shifts_by_id[part_shift.id]
+        assert not _eligible_shift(context, context_employee, target_date, context_shift, 1, {})
+
+        employee.employment_type = EmploymentType.PART_TIME
+        session.commit()
+        context = load_context(session, simple_period)
+        context_employee = next(item for item in context.employees if item.id == employee.id)
+        context_shift = context.shifts_by_id[part_shift.id]
+        assert _eligible_shift(context, context_employee, target_date, context_shift, 1, {})
+
+
+def test_staffing_group_lower_bound_is_generated_and_validated(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        group_date = date(2026, 7, 20)
+        member_shifts = session.scalars(
+            select(ShiftType).where(
+                ShiftType.code.in_(["FREE_EARLY", "3_LATE", "EARLY_REST", "EARLY_PAID"])
+            )
+        ).all()
+        member_ids = {shift.id for shift in member_shifts}
+        assert len(member_ids) == 4
+
+        first_setting = session.scalar(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period
+            )
+        )
+        assert first_setting is not None
+        first_setting.holiday_target_units -= 2
+        group = StaffingGroupRule(
+            name="早出グループ 月曜 1名以上",
+            scope=RuleScope.DATE,
+            target_date=group_date,
+            min_count=1,
+            active=True,
+        )
+        group.members = [
+            StaffingGroupRuleMember(shift_type_id=shift_id) for shift_id in sorted(member_ids)
+        ]
+        session.add(group)
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        version_id = result["version"]["id"]
+        assert validate_version(version_id) == []
+        assignments = session.scalars(
+            select(Assignment).where(Assignment.version_id == version_id)
+        ).all()
+        assert (
+            sum(
+                assignment.target_date == group_date
+                and assignment.shift_type_id in member_ids
+                for assignment in assignments
+            )
+            >= 1
+        )
+
+        context = load_context(session, simple_period)
+        assignment_map = {
+            (assignment.employee_id, assignment.target_date): assignment.shift_type_id
+            for assignment in assignments
+        }
+        early_3f = session.scalar(select(ShiftType).where(ShiftType.code == "3_EARLY"))
+        assert early_3f is not None
+        for assignment in assignments:
+            if assignment.target_date == group_date and assignment.shift_type_id in member_ids:
+                assignment_map[(assignment.employee_id, group_date)] = early_3f.id
+        errors, _ = validate_assignment_map(context, assignment_map)
+        assert any("勤務グループ" in message for message in errors)
+
+
+def test_part_weekly_default_and_off_request_generate_relief_late(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        full_time_settings = session.scalars(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period
+            )
+        ).all()
+        assert len(full_time_settings) == 2
+        full_time_settings[0].holiday_target_units = 26
+        full_time_settings[1].holiday_target_units = 28
+
+        part_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        relief_shift = session.scalar(
+            select(ShiftType).where(ShiftType.code == "3_RELIEF_LATE")
+        )
+        rest_shift = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assert part_shift is not None
+        assert relief_shift is not None
+        assert rest_shift is not None
+        part_employee = Employee(
+            code="P01",
+            name="3階パート",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(part_employee)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                holiday_target_units=56,
+                paid_leave_target_units=0,
+            )
+        )
+        session.add(
+            EmployeePartWeeklyDefault(
+                employee_id=part_employee.id,
+                weekday=0,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+            )
+        )
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                target_date=date(2026, 7, 27),
+                request_type=RequestType.OFF,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20, save=False)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        context = load_context(session, simple_period)
+        mondays = [target_date for target_date in context.dates if target_date.weekday() == 0]
+        for target_date in mondays:
+            expected_shift_id = (
+                rest_shift.id if target_date == date(2026, 7, 27) else part_shift.id
+            )
+            assert result["assignments"][(part_employee.id, target_date)] == expected_shift_id
+            expected_relief_count = 1 if target_date == date(2026, 7, 27) else 0
+            assert (
+                sum(
+                    assigned_date == target_date and shift_id == relief_shift.id
+                    for (_employee_id, assigned_date), shift_id in result[
+                        "assignments"
+                    ].items()
+                )
+                == expected_relief_count
+            )
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_common_relief_late_shift_covers_absent_part_default(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        for code in ("3_RELIEF_LATE", "4_RELIEF_LATE"):
+            specific_relief = session.scalar(select(ShiftType).where(ShiftType.code == code))
+            assert specific_relief is not None
+            specific_relief.active = False
+        common_relief = ShiftType(
+            code="SHIFT_LATE_F",
+            name="遅F",
+            symbol="遅F",
+            floor=Floor.COMMON,
+            category=ShiftCategory.LATE,
+            display_order=900,
+            counts_as_work_day=True,
+            counts_toward_staffing=True,
+        )
+        session.add(common_relief)
+        full_time_settings = session.scalars(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period
+            )
+        ).all()
+        full_time_settings[0].holiday_target_units = 26
+        full_time_settings[1].holiday_target_units = 28
+
+        part_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        rest_shift = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        assert part_shift is not None
+        assert rest_shift is not None
+        part_employee = Employee(
+            code="P05",
+            name="3階パート",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(part_employee)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                holiday_target_units=56,
+                paid_leave_target_units=0,
+            )
+        )
+        session.add(
+            EmployeePartWeeklyDefault(
+                employee_id=part_employee.id,
+                weekday=0,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+            )
+        )
+        target = date(2026, 7, 27)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                target_date=target,
+                request_type=RequestType.OFF,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+        requirements = part_replacement_requirements(context)
+
+        assert additions[(target, common_relief.id)] == 1
+        assert [
+            (item.target_date, item.marker, item.shift_type_id, item.required_count)
+            for item in requirements
+        ] == [(target, "3", common_relief.id, 1)]
+
+        result = generate_schedule(simple_period, time_limit_seconds=20, save=False)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert result["assignments"][(part_employee.id, target)] == rest_shift.id
+        assigned_relief = [
+            employee_id
+            for (employee_id, assigned_date), shift_id in result["assignments"].items()
+            if assigned_date == target and shift_id == common_relief.id
+        ]
+        assert len(assigned_relief) == 1
+        assigned_employee = session.get(Employee, assigned_relief[0])
+        assert assigned_employee is not None
+        assert assigned_employee.primary_floor in {Floor.FLOOR_3, Floor.COMMON}
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_common_relief_late_counts_both_floor_absences(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        for code in ("3_RELIEF_LATE", "4_RELIEF_LATE"):
+            specific_relief = session.scalar(select(ShiftType).where(ShiftType.code == code))
+            assert specific_relief is not None
+            specific_relief.active = False
+        common_relief = ShiftType(
+            code="SHIFT_LATE_F",
+            name="遅F",
+            symbol="遅F",
+            floor=Floor.COMMON,
+            category=ShiftCategory.LATE,
+            display_order=900,
+            counts_as_work_day=True,
+            counts_toward_staffing=True,
+        )
+        session.add(common_relief)
+        part_shift_3 = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        part_shift_4 = session.scalar(select(ShiftType).where(ShiftType.code == "4_PART"))
+        assert part_shift_3 is not None
+        assert part_shift_4 is not None
+        target = date(2026, 7, 27)
+        part_employees = [
+            Employee(
+                code="P06",
+                name="3階パート",
+                employment_type=EmploymentType.PART_TIME,
+                primary_floor=Floor.FLOOR_3,
+                night_min=0,
+                night_target=0,
+                night_max=0,
+            ),
+            Employee(
+                code="P07",
+                name="4階パート",
+                employment_type=EmploymentType.PART_TIME,
+                primary_floor=Floor.FLOOR_4,
+                night_min=0,
+                night_target=0,
+                night_max=0,
+            ),
+        ]
+        session.add_all(part_employees)
+        session.flush()
+        for employee, part_shift in zip(
+            part_employees,
+            [part_shift_3, part_shift_4],
+            strict=True,
+        ):
+            session.add(
+                PeriodEmployeeSetting(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    holiday_target_units=56,
+                    paid_leave_target_units=0,
+                )
+            )
+            session.add(
+                EmployeePartWeeklyDefault(
+                    employee_id=employee.id,
+                    weekday=0,
+                    request_type=RequestType.SHIFT,
+                    shift_type_id=part_shift.id,
+                )
+            )
+            session.add(
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    target_date=target,
+                    request_type=RequestType.OFF,
+                    source="TEST",
+                )
+            )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+        requirements = part_replacement_requirements(context)
+
+        assert additions[(target, common_relief.id)] == 2
+        assert {
+            (item.target_date, item.marker, item.shift_type_id, item.required_count)
+            for item in requirements
+        } == {
+            (target, "3", common_relief.id, 1),
+            (target, "4", common_relief.id, 1),
+        }
+
+
+def test_part_weekly_default_without_absence_does_not_generate_relief_late(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        part_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        relief_shift = session.scalar(
+            select(ShiftType).where(ShiftType.code == "3_RELIEF_LATE")
+        )
+        assert part_shift is not None
+        assert relief_shift is not None
+        part_employee = Employee(
+            code="P03",
+            name="3階パート",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(part_employee)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                holiday_target_units=56,
+                paid_leave_target_units=0,
+            )
+        )
+        session.add(
+            EmployeePartWeeklyDefault(
+                employee_id=part_employee.id,
+                weekday=0,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+
+        assert all(
+            shift_id != relief_shift.id
+            for (_target_date, shift_id) in additions
+        )
+
+
+def test_part_nth_default_off_request_and_relief_request_share_relief_count(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        part_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        relief_shift = session.scalar(
+            select(ShiftType).where(ShiftType.code == "3_RELIEF_LATE")
+        )
+        full_time = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert part_shift is not None
+        assert relief_shift is not None
+        assert full_time is not None
+        part_employee = Employee(
+            code="P02",
+            name="第4月曜パート",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(part_employee)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                holiday_target_units=58,
+                paid_leave_target_units=0,
+            )
+        )
+        target = date(2026, 7, 27)
+        session.add(
+            EmployeePartNthWeekdayDefault(
+                employee_id=part_employee.id,
+                nth=4,
+                weekday=0,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+            )
+        )
+        session.add_all(
+            [
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=part_employee.id,
+                    target_date=target,
+                    request_type=RequestType.OFF,
+                    source="UI",
+                ),
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=full_time.id,
+                    target_date=target,
+                    request_type=RequestType.SHIFT,
+                    shift_type_id=relief_shift.id,
+                    source="UI",
+                ),
+            ]
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+
+        assert additions[(target, relief_shift.id)] == 1
+
+
+def test_relief_late_request_adds_required_replacement_count(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        relief_shift = session.scalar(
+            select(ShiftType).where(ShiftType.code == "3_RELIEF_LATE")
+        )
+        full_time = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert relief_shift is not None
+        assert full_time is not None
+        target = date(2026, 7, 21)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=full_time.id,
+                target_date=target,
+                request_type=RequestType.SHIFT,
+                shift_type_id=relief_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+
+        assert additions[(target, relief_shift.id)] == 1
+
+
+def test_explicit_part_shift_request_does_not_add_relief_late(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        part_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_PART"))
+        relief_shift = session.scalar(
+            select(ShiftType).where(ShiftType.code == "3_RELIEF_LATE")
+        )
+        assert part_shift is not None
+        assert relief_shift is not None
+        part_employee = Employee(
+            code="P04",
+            name="3階パート希望",
+            employment_type=EmploymentType.PART_TIME,
+            primary_floor=Floor.FLOOR_3,
+            night_min=0,
+            night_target=0,
+            night_max=0,
+        )
+        session.add(part_employee)
+        session.flush()
+        session.add(
+            PeriodEmployeeSetting(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                holiday_target_units=59,
+                paid_leave_target_units=0,
+            )
+        )
+        target = date(2026, 7, 21)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=part_employee.id,
+                target_date=target,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        additions = part_replacement_additions(context)
+
+        assert (target, relief_shift.id) not in additions
+
+
+def test_allow_without_staffing_rule_allows_unruled_extra_staffing(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        free_early = session.scalar(select(ShiftType).where(ShiftType.code == "FREE_EARLY"))
+        assert employee is not None
+        assert free_early is not None
+        assert free_early.allow_without_staffing_rule
+        setting = session.scalar(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period,
+                PeriodEmployeeSetting.employee_id == employee.id,
+            )
+        )
+        assert setting is not None
+        setting.holiday_target_units -= 2
+        session.commit()
+
+        target_date = date(2026, 7, 16)
+        result = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            fixed_assignments={(employee.id, target_date): free_early.id},
+            save=False,
+        )
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        assert result["assignments"][(employee.id, target_date)] == free_early.id
+        context = load_context(session, simple_period)
+        errors, _ = validate_assignment_map(context, result["assignments"])
+        assert errors == []
+
+
+def test_unruled_counted_shift_is_still_zero_when_not_marked_flexible(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        blocked = ShiftType(
+            code="UNRULED_BLOCKED",
+            name="Unruled blocked",
+            symbol="UB",
+            category=ShiftCategory.DAY,
+            floor=Floor.COMMON,
+            counts_as_work_day=True,
+            counts_toward_staffing=True,
+            allow_without_staffing_rule=False,
+        )
+        session.add(blocked)
+        setting = session.scalar(
+            select(PeriodEmployeeSetting).where(
+                PeriodEmployeeSetting.period_id == simple_period,
+                PeriodEmployeeSetting.employee_id == employee.id,
+            )
+        )
+        assert setting is not None
+        setting.holiday_target_units -= 2
+        session.commit()
+
+        target_date = date(2026, 7, 16)
+        result = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            fixed_assignments={(employee.id, target_date): blocked.id},
+            save=False,
+        )
+
+        assert result["status"] not in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+
+
+def test_validator_rejects_unrequested_request_only_shift(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in result
+        version = session.get(ScheduleVersion, result["version"]["id"])
+        assert version is not None
+        travel = ShiftType(
+            code="TRAVEL_VALIDATION",
+            name="出張",
+            symbol="出張",
+            category=ShiftCategory.TRAVEL,
+            floor=Floor.COMMON,
+            counts_as_work_day=True,
+            counts_toward_staffing=False,
+            request_only=True,
+        )
+        session.add(travel)
+        session.commit()
+
+        context = load_context(session, simple_period)
+        assignments = {
+            (item.employee_id, item.target_date): item.shift_type_id
+            for item in session.scalars(
+                select(Assignment).where(Assignment.version_id == version.id)
+            ).all()
+        }
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        assignments[(employee.id, date(2026, 7, 16))] = travel.id
+
+        errors, _ = validate_assignment_map(context, assignments)
+
+        assert any("希望時のみ勤務" in message for message in errors)
+
+
+def test_validator_rejects_full_time_part_time_only_shift_with_request(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in result
+        version = session.get(ScheduleVersion, result["version"]["id"])
+        assert version is not None
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        assert employee is not None
+        part_shift = ShiftType(
+            code="PART_ONLY_VALIDATOR",
+            name="パート限定",
+            symbol="③",
+            category=ShiftCategory.DAY,
+            floor=Floor.FLOOR_3,
+            counts_toward_staffing=False,
+            request_only=True,
+            part_time_only=True,
+        )
+        session.add(part_shift)
+        session.flush()
+        target_date = date(2026, 7, 16)
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=part_shift.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        assignments = {
+            (item.employee_id, item.target_date): item.shift_type_id
+            for item in session.scalars(
+                select(Assignment).where(Assignment.version_id == version.id)
+            ).all()
+        }
+        assignments[(employee.id, target_date)] = part_shift.id
+
+        errors, _ = validate_assignment_map(context, assignments)
+
+        assert any("禁止または所属外" in message for message in errors)
+
+
+def test_validator_reports_unknown_shift_ids_without_crashing(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in result
+        version = session.get(ScheduleVersion, result["version"]["id"])
+        assert version is not None
+        assignments = {
+            (item.employee_id, item.target_date): item.shift_type_id
+            for item in session.scalars(
+                select(Assignment).where(Assignment.version_id == version.id)
+            ).all()
+        }
+        first_key = next(iter(assignments))
+        assignments[first_key] = "SHIFT_3_LATE"
+        context = load_context(session, simple_period)
+
+        errors, _ = validate_assignment_map(context, assignments)
+
+        assert any("存在しない勤務区分" in message for message in errors)
+def test_start_date_post_night_request_uses_virtual_previous_night(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        post_night = session.scalar(select(ShiftType).where(ShiftType.code == "POST_NIGHT"))
+        assert employee is not None
+        assert post_night is not None
+        employee.can_work_night = True
+        employee.night_max = 1
+        setting = session.get(PeriodEmployeeSetting, (simple_period, employee.id))
+        assert setting is not None
+        setting.holiday_target_units = 20
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 16),
+                request_type=RequestType.SHIFT,
+                shift_type_id=post_night.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        version_id = result["version"]["id"]
+        assert validate_version(version_id) == []
+        assignments = {
+            item.target_date: item.shift_type
+            for item in session.scalars(
+                select(Assignment).where(
+                    Assignment.version_id == version_id,
+                    Assignment.employee_id == employee.id,
+                )
+            ).all()
+        }
+        assert assignments[date(2026, 7, 16)].id == post_night.id
+        assert assignments[date(2026, 7, 17)].category == ShiftCategory.REST
+
+
+def test_start_date_post_night_request_conflicts_with_previous_final(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        rest = session.scalar(select(ShiftType).where(ShiftType.code == "REST"))
+        post_night = session.scalar(select(ShiftType).where(ShiftType.code == "POST_NIGHT"))
+        assert employee is not None
+        assert rest is not None
+        assert post_night is not None
+        previous_period = SchedulePeriod(
+            start_date=date(2026, 6, 16),
+            end_date=date(2026, 7, 15),
+            status=PeriodStatus.CLOSED,
+            default_max_consecutive_days=5,
+        )
+        session.add(previous_period)
+        session.flush()
+        previous_version = ScheduleVersion(
+            period_id=previous_period.id,
+            version_number=1,
+            status=VersionStatus.FINAL,
+            reason="TEST",
+            solver_status=SolverStatus.SUCCESS,
+            solver_seconds=0,
+            input_fingerprint="previous",
+        )
+        session.add(previous_version)
+        session.flush()
+        session.add(
+            Assignment(
+                version_id=previous_version.id,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 15),
+                shift_type_id=rest.id,
+                symbol_snapshot=rest.symbol,
+                source=AssignmentSource.GENERATED,
+            )
+        )
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 16),
+                request_type=RequestType.SHIFT,
+                shift_type_id=post_night.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert any(
+            issue["code"] == "START_POST_NIGHT_PREVIOUS_FINAL_CONFLICT"
+            for issue in precheck["issues"]
+        )
+
+
+def test_requested_work_over_max_consecutive_is_precheck_error(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert day_shift is not None
+        for offset in range(6):
+            session.add(
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    target_date=date(2026, 7, 16).fromordinal(
+                        date(2026, 7, 16).toordinal() + offset
+                    ),
+                    request_type=RequestType.SHIFT,
+                    shift_type_id=day_shift.id,
+                    source="TEST",
+                )
+            )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert any(
+            issue["code"] == "MAX_CONSECUTIVE_REQUEST_EXCEEDS_LIMIT"
+            and issue["employee_id"] == employee.id
+            for issue in precheck["issues"]
+        )
+
+
+def test_half_holiday_parity_precheck_warns_and_generation_adds_auto_half_holiday(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        early_rest = session.scalar(select(ShiftType).where(ShiftType.code == "EARLY_REST"))
+        rest_early = session.scalar(select(ShiftType).where(ShiftType.code == "REST_EARLY"))
+        assert employee is not None
+        assert early_rest is not None
+        assert rest_early is not None
+        setting = session.get(PeriodEmployeeSetting, (simple_period, employee.id))
+        assert setting is not None
+        setting.holiday_target_units = 20
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 17),
+                request_type=RequestType.SHIFT,
+                shift_type_id=early_rest.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert any(
+            warning["code"] == "HALF_HOLIDAY_AUTO_REST_AVAILABLE"
+            and warning["employee_id"] == employee.id
+            for warning in precheck["warnings"]
+        )
+        assert all(
+            issue["code"] != "HALF_HOLIDAY_PARITY_MISMATCH"
+            for issue in precheck["issues"]
+        )
+
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+
+        assert result["status"] in {
+            SolverStatus.SUCCESS.value,
+            SolverStatus.FEASIBLE_TIMEOUT.value,
+        }
+        version_id = result["version"]["id"]
+        assert validate_version(version_id) == []
+        half_assignments = [
+            item
+            for item in session.scalars(
+                select(Assignment)
+                .where(
+                    Assignment.version_id == version_id,
+                    Assignment.employee_id == employee.id,
+                )
+            ).all()
+            if item.shift_type_id in {early_rest.id, rest_early.id}
+        ]
+        assert len(half_assignments) == 2
+        assert {item.target_date for item in half_assignments} >= {date(2026, 7, 17)}
+
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 18),
+                request_type=RequestType.SHIFT,
+                shift_type_id=rest_early.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert all(
+            issue["code"] != "HALF_HOLIDAY_PARITY_MISMATCH"
+            for issue in precheck["issues"]
+        )
+
+
+def test_auto_half_holiday_disabled_is_precheck_error(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        early_rest = session.scalar(select(ShiftType).where(ShiftType.code == "EARLY_REST"))
+        assert employee is not None
+        assert early_rest is not None
+        employee.can_auto_half_day = False
+        setting = session.get(PeriodEmployeeSetting, (simple_period, employee.id))
+        assert setting is not None
+        setting.holiday_target_units = 20
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=date(2026, 7, 17),
+                request_type=RequestType.SHIFT,
+                shift_type_id=early_rest.id,
+                source="TEST",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert any(
+            issue["code"] == "HALF_HOLIDAY_AUTO_DISABLED"
+            and issue["employee_id"] == employee.id
+            for issue in precheck["issues"]
+        )
+        assert all(
+            warning["code"] != "HALF_HOLIDAY_AUTO_REST_AVAILABLE"
+            for warning in precheck["warnings"]
+        )
+
+
+def test_half_holiday_request_limit_is_precheck_error(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        early_rest = session.scalar(select(ShiftType).where(ShiftType.code == "EARLY_REST"))
+        rest_early = session.scalar(select(ShiftType).where(ShiftType.code == "REST_EARLY"))
+        assert employee is not None
+        assert early_rest is not None
+        assert rest_early is not None
+        for target_date, shift in [
+            (date(2026, 7, 17), early_rest),
+            (date(2026, 7, 18), rest_early),
+            (date(2026, 7, 19), early_rest),
+        ]:
+            session.add(
+                ShiftRequest(
+                    period_id=simple_period,
+                    employee_id=employee.id,
+                    target_date=target_date,
+                    request_type=RequestType.SHIFT,
+                    shift_type_id=shift.id,
+                    source="TEST",
+                )
+            )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        precheck = precheck_context(context)
+
+        assert any(
+            issue["code"] == "HALF_HOLIDAY_LIMIT_EXCEEDED"
+            and issue["employee_id"] == employee.id
+            for issue in precheck["issues"]
+        )

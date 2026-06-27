@@ -1,0 +1,108 @@
+<dialog id="paste-resolution-dialog" class="dialog-panel" aria-labelledby="paste-resolution-title">
+  <form id="paste-resolution-form" method="dialog">
+    <h2 id="paste-resolution-title" class="text-lg font-semibold">貼付候補の確認</h2>
+    <p class="mt-1 text-sm text-slate-600">記号だけでは一意に決まらないセルがあります。</p>
+    <div id="paste-resolution-list" class="mt-4 max-h-80 space-y-3 overflow-auto"></div>
+    <div class="mt-5 flex justify-end gap-2">
+      <button id="paste-resolution-cancel" type="button" class="button-secondary">キャンセル</button>
+      <button type="submit" class="button-primary">全セルを適用</button>
+    </div>
+    <p id="paste-resolution-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </form>
+</dialog>
+
+<dialog id="unsaved-dialog" class="dialog-panel" role="alertdialog" aria-labelledby="unsaved-title" aria-describedby="unsaved-description">
+  <form method="dialog">
+    <h2 id="unsaved-title" class="text-lg font-semibold">未保存の変更</h2>
+    <p id="unsaved-description" class="mt-3 text-sm text-slate-700">保存していない変更を破棄して移動しますか。</p>
+    <div class="mt-5 flex justify-end gap-2">
+      <button id="unsaved-cancel" type="button" class="button-secondary">編集を続ける</button>
+      <button id="unsaved-discard" type="button" class="button-danger">破棄して移動</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="delete-period-dialog" class="dialog-panel" role="alertdialog" aria-labelledby="delete-period-title" aria-describedby="delete-period-description">
+  <form id="delete-period-form" method="dialog">
+    <h2 id="delete-period-title" class="text-lg font-semibold">対象期間を完全削除</h2>
+    <p id="delete-period-description" class="mt-3 text-sm text-red-800">
+      希望、公休設定、生成版、確定版、割当、警告をすべて削除します。削除直前にローカルバックアップを作成します。
+    </p>
+    <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
+      <dt class="font-medium text-slate-600">対象期間</dt><dd id="delete-period-range" class="tabular-nums"></dd>
+      <dt class="font-medium text-slate-600">希望</dt><dd id="delete-period-requests" class="tabular-nums"></dd>
+      <dt class="font-medium text-slate-600">生成版</dt><dd id="delete-period-versions" class="tabular-nums"></dd>
+      <dt class="font-medium text-slate-600">確定版</dt><dd id="delete-period-final-versions" class="tabular-nums"></dd>
+    </dl>
+    <label for="delete-period-confirmation" class="mt-4 block text-sm font-medium text-slate-700">
+      確認のため対象月「<span id="delete-period-expected" class="font-semibold tabular-nums"></span>」を入力
+    </label>
+    <input id="delete-period-confirmation" class="field-input mt-1" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="YYYY-MM" required aria-describedby="delete-period-confirmation-help delete-period-error">
+    <p id="delete-period-confirmation-help" class="mt-1 text-xs text-slate-600">完全に一致するまで削除ボタンは有効になりません。</p>
+    <div class="mt-5 flex justify-end gap-2">
+      <button id="delete-period-cancel" type="button" class="button-secondary">キャンセル</button>
+      <button id="delete-period-confirm" type="submit" class="button-danger" disabled>完全削除する</button>
+    </div>
+    <p id="delete-period-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </form>
+</dialog>
+
+<dialog id="absence-dialog" class="dialog-panel">
+  <form id="absence-form" method="dialog">
+    <h2 class="text-lg font-semibold">欠勤を登録</h2>
+    <label class="mt-4 block">職員<select id="absence-employee" class="field-input" required></select></label>
+    <div class="mt-3 grid grid-cols-2 gap-3">
+      <label class="block">欠勤開始日<input id="absence-start" type="date" class="field-input" required></label>
+      <label class="block">欠勤終了日<input id="absence-end" type="date" class="field-input" required></label>
+    </div>
+    <p class="mt-2 text-xs text-slate-600">期間外の勤務は固定し、必要最小限の職員だけ再調整します。</p>
+    <p id="absence-status" class="mt-3 text-sm text-slate-600" aria-live="polite"></p>
+    <div id="absence-relaxation-panel" class="mt-4 hidden rounded-md border border-amber-200 bg-amber-50 p-3">
+      <p class="text-sm font-semibold text-amber-900">勤務グループ人数を一時緩和して再実行</p>
+      <p class="mt-1 text-xs text-amber-800">選択した緩和はこの欠勤補充だけに使い、勤務グループ人数の設定は変更しません。</p>
+      <div id="absence-relaxation-list" class="mt-2 space-y-2"></div>
+      <button id="absence-relaxation-submit" type="button" class="button-secondary mt-3">選択した緩和で再実行</button>
+    </div>
+    <div class="mt-5 flex justify-end gap-2"><button id="absence-cancel" type="button" class="button-secondary">キャンセル</button><button id="absence-submit" type="submit" class="button-primary">欠勤補充を実行</button></div>
+    <p id="absence-error" class="field-error mt-2 hidden max-h-72 overflow-y-auto whitespace-pre-line break-words" aria-live="assertive"></p>
+  </form>
+</dialog>
+
+<dialog id="local-regenerate-dialog" class="dialog-panel">
+  <form id="local-regenerate-form" method="dialog">
+    <h2 class="text-lg font-semibold">局所再生成</h2>
+    <div class="mt-4 grid grid-cols-2 gap-3">
+      <label>開始日<input id="local-start" type="date" class="field-input" required></label>
+      <label>終了日<input id="local-end" type="date" class="field-input" required></label>
+    </div>
+    <label class="mt-3 block">対象職員<select id="local-employee" class="field-input"><option value="">全職員</option></select></label>
+    <div class="mt-5 flex justify-end gap-2"><button id="local-cancel" type="button" class="button-secondary">キャンセル</button><button type="submit" class="button-primary">新版を生成</button></div>
+    <p id="local-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </form>
+</dialog>
+
+<dialog id="employee-retirement-dialog" class="dialog-panel" aria-labelledby="employee-retirement-title">
+  <form id="employee-retirement-form" method="dialog">
+    <h2 id="employee-retirement-title" class="text-lg font-semibold">退職日を設定</h2>
+    <p id="employee-retirement-employee" class="mt-2 text-sm text-slate-700"></p>
+    <label class="mt-4 block">退職日<input id="employee-retirement-date" type="date" class="field-input" required></label>
+    <div class="mt-5 flex justify-end gap-2">
+      <button id="employee-retirement-cancel" type="button" class="button-secondary">キャンセル</button>
+      <button type="submit" class="button-primary">設定する</button>
+    </div>
+    <p id="employee-retirement-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </form>
+</dialog>
+
+<dialog id="restore-dialog" class="dialog-panel" role="alertdialog" aria-labelledby="restore-title" aria-describedby="restore-description">
+  <form id="restore-form" method="dialog">
+    <h2 id="restore-title" class="text-lg font-semibold">バックアップを復元</h2>
+    <p id="restore-description" class="mt-3 text-sm text-slate-700">現在のローカルDBを置き換えます。復元後は画面を再読込します。</p>
+    <input id="restore-name" type="hidden">
+    <div class="mt-5 flex justify-end gap-2">
+      <button id="restore-cancel" type="button" class="button-secondary">キャンセル</button>
+      <button type="submit" class="button-danger">復元する</button>
+    </div>
+    <p id="restore-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </form>
+</dialog>

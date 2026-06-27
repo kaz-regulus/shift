@@ -1,0 +1,735 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from shift_planner.domain import EmploymentType, RequestType, ShiftCategory
+from shift_planner.models import (
+    Employee,
+    PeriodEmployeeSetting,
+    SchedulePeriod,
+    ShiftRequest,
+    ShiftType,
+)
+from shift_planner.services.period_settings import ensure_period_employee_settings
+from shift_planner.services.request_day_shifts import (
+    is_full_time_request_day_allowed_by_default,
+)
+from shift_planner.services.restrictions import is_shift_allowed
+from shift_planner.services.scheduling_context import (
+    SchedulingContext,
+    employee_can_cover_part_replacement,
+    load_context,
+    part_replacement_requirements,
+    start_post_night_previous_final_conflicts,
+)
+
+
+AUTO_HALF_HOLIDAY_CODES = {
+    "EARLY_REST",
+    "REST_EARLY",
+    "SHIFT_EARLY_REST",
+    "SHIFT_REST_EARLY",
+}
+MAX_HALF_HOLIDAY_ASSIGNMENTS = 2
+
+
+def _days(units: int) -> str:
+    return f"{units / 2:g}"
+
+
+def fixed_holiday_units_by_employee(context: SchedulingContext) -> dict[str, int]:
+    totals: dict[str, int] = defaultdict(int)
+    shifts = context.shifts_by_id
+    for (employee_id, _target_date), request in context.requests.items():
+        if request.request_type == RequestType.OFF:
+            totals[employee_id] += 2
+        elif request.request_type == RequestType.SHIFT and request.shift_type_id:
+            totals[employee_id] += shifts[request.shift_type_id].holiday_units
+    return dict(totals)
+
+
+def fixed_paid_leave_units_by_employee(context: SchedulingContext) -> dict[str, int]:
+    totals: dict[str, int] = defaultdict(int)
+    shifts = context.shifts_by_id
+    for (employee_id, _target_date), request in context.requests.items():
+        if request.request_type == RequestType.PAID_LEAVE:
+            shift = shifts.get(request.shift_type_id or "")
+            totals[employee_id] += shift.paid_leave_units if shift and shift.paid_leave_units else 2
+        elif request.request_type == RequestType.SHIFT and request.shift_type_id:
+            totals[employee_id] += shifts[request.shift_type_id].paid_leave_units
+    return dict(totals)
+
+
+def half_holiday_request_details(context: SchedulingContext) -> dict[str, list[dict[str, Any]]]:
+    details: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    shifts = context.shifts_by_id
+    for (employee_id, target_date), request in context.requests.items():
+        if request.request_type != RequestType.SHIFT or not request.shift_type_id:
+            continue
+        shift = shifts.get(request.shift_type_id)
+        if (
+            not shift
+            or shift.code not in AUTO_HALF_HOLIDAY_CODES
+            or shift.holiday_units != 1
+            or shift.paid_leave_units != 0
+        ):
+            continue
+        details[employee_id].append(
+            {
+                "target_date": target_date.isoformat(),
+                "shift_type_id": shift.id,
+                "shift_symbol": shift.symbol,
+            }
+        )
+    return details
+
+
+def auto_half_holiday_candidates(context: SchedulingContext, employee: Employee) -> list[dict[str, Any]]:
+    if not employee.can_auto_half_day:
+        return []
+    candidates: list[dict[str, Any]] = []
+    for target_date in context.dates:
+        if not employee.is_available(target_date):
+            continue
+        if (employee.id, target_date) in context.requests:
+            continue
+        if (employee.id, target_date) in context.fixed_assignments:
+            continue
+        for shift in context.shifts:
+            if (
+                shift.code not in AUTO_HALF_HOLIDAY_CODES
+                or shift.holiday_units != 1
+                or shift.paid_leave_units != 0
+                or not shift.active
+            ):
+                continue
+            if not is_shift_allowed(context, employee, target_date, shift, phase=5):
+                continue
+            candidates.append(
+                {
+                    "target_date": target_date.isoformat(),
+                    "shift_type_id": shift.id,
+                    "shift_symbol": shift.symbol,
+                }
+            )
+    return candidates
+
+
+def requested_work_streak_issues(context: SchedulingContext) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    requested_work_dates: dict[str, set[date]] = defaultdict(set)
+    shifts = context.shifts_by_id
+    for (employee_id, target_date), request in context.requests.items():
+        if request.request_type == RequestType.GENERIC_NIGHT:
+            requested_work_dates[employee_id].add(target_date)
+            continue
+        if request.request_type != RequestType.SHIFT or not request.shift_type_id:
+            continue
+        shift = shifts.get(request.shift_type_id)
+        if shift and shift.counts_as_work_day:
+            requested_work_dates[employee_id].add(target_date)
+
+    for employee in context.employees:
+        dates = requested_work_dates.get(employee.id)
+        if not dates:
+            continue
+        setting = context.settings[employee.id]
+        max_consecutive = (
+            setting.max_consecutive_days_override
+            or employee.max_consecutive_days
+            or context.period.default_max_consecutive_days
+        )
+        consecutive = 0
+        streak_start: date | None = None
+        cursor = context.period.start_date - timedelta(days=1)
+        while True:
+            previous = context.previous_assignments.get((employee.id, cursor))
+            if not previous or not previous.shift_type.counts_as_work_day:
+                break
+            consecutive += 1
+            streak_start = cursor
+            cursor -= timedelta(days=1)
+        for target_date in context.dates:
+            if target_date in dates:
+                if consecutive == 0:
+                    streak_start = target_date
+                consecutive += 1
+                if consecutive > max_consecutive:
+                    issues.append(
+                        {
+                            "code": "MAX_CONSECUTIVE_REQUEST_EXCEEDS_LIMIT",
+                            "severity": "ERROR",
+                            "employee_id": employee.id,
+                            "employee_name": employee.name,
+                            "start_date": (streak_start or target_date).isoformat(),
+                            "end_date": target_date.isoformat(),
+                            "consecutive_days": consecutive,
+                            "max_consecutive_days": max_consecutive,
+                            "message": (
+                                f"{employee.name}の希望勤務が"
+                                f"{(streak_start or target_date).isoformat()}〜{target_date.isoformat()}で"
+                                f"最大連勤{max_consecutive}日を超えています。"
+                            ),
+                            "suggestion": (
+                                "希望勤務を変更し、勤務日が最大連勤以内になるようにしてください。"
+                            ),
+                        }
+                    )
+                    break
+            else:
+                consecutive = 0
+                streak_start = None
+    return issues
+
+
+def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any]]]:
+    issues: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    fixed_holidays = fixed_holiday_units_by_employee(context)
+    half_holidays = half_holiday_request_details(context)
+    issues.extend(requested_work_streak_issues(context))
+
+    for conflict in start_post_night_previous_final_conflicts(context):
+        previous_label = conflict.get("previous_shift_symbol") or "勤務なし"
+        issues.append(
+            {
+                "code": "START_POST_NIGHT_PREVIOUS_FINAL_CONFLICT",
+                "severity": "ERROR",
+                "employee_id": conflict["employee_id"],
+                "employee_name": conflict["employee_name"],
+                "target_date": conflict["target_date"].isoformat(),
+                "shift_type_id": conflict["shift_type_id"],
+                "previous_date": conflict["previous_date"].isoformat(),
+                "message": (
+                    f"{conflict['employee_name']}の{conflict['target_date'].isoformat()}の"
+                    f"明け希望は、前月確定版の{conflict['previous_date'].isoformat()}が"
+                    f"{previous_label}のため成立しません。"
+                ),
+                "suggestion": "前月確定版を確認するか、開始日の明け希望を変更してください。",
+            }
+        )
+
+    for employee in context.employees:
+        setting = context.settings[employee.id]
+        fixed_units = fixed_holidays.get(employee.id, 0)
+        half_holiday_count = len(half_holidays.get(employee.id, []))
+        if half_holiday_count > MAX_HALF_HOLIDAY_ASSIGNMENTS:
+            issues.append(
+                {
+                    "code": "HALF_HOLIDAY_LIMIT_EXCEEDED",
+                    "severity": "ERROR",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "current_count": half_holiday_count,
+                    "max_count": MAX_HALF_HOLIDAY_ASSIGNMENTS,
+                    "half_holiday_requests": half_holidays[employee.id],
+                    "message": (
+                        f"{employee.name}の早/休・休/早が希望だけで{half_holiday_count}件あります。"
+                        f"上限は合計{MAX_HALF_HOLIDAY_ASSIGNMENTS}件です。"
+                    ),
+                    "suggestion": (
+                        f"早/休・休/早の希望を合計{MAX_HALF_HOLIDAY_ASSIGNMENTS}件以内にしてください。"
+                    ),
+                }
+            )
+        if (
+            employee.employment_type != EmploymentType.PART_TIME
+            and fixed_units > setting.holiday_target_units
+        ):
+            issues.append(
+                {
+                    "code": "FIXED_HOLIDAY_EXCEEDS_TARGET",
+                    "severity": "ERROR",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "current_units": setting.holiday_target_units,
+                    "required_units": fixed_units,
+                    "current_days": fixed_units_to_days(setting.holiday_target_units),
+                    "required_days": fixed_units_to_days(fixed_units),
+                    "message": (
+                        f"{employee.name}の固定公休が{_days(fixed_units)}日あり、"
+                        f"職員別公休{_days(setting.holiday_target_units)}日を超えています。"
+                    ),
+                    "suggestion": f"職員別公休: {_days(fixed_units)}日へ変更",
+                }
+            )
+
+    for employee in context.employees:
+        if employee.employment_type == EmploymentType.PART_TIME:
+            continue
+        setting = context.settings[employee.id]
+        fixed_units = fixed_holidays.get(employee.id, 0)
+        if fixed_units > setting.holiday_target_units:
+            continue
+        if len(half_holidays.get(employee.id, [])) > MAX_HALF_HOLIDAY_ASSIGNMENTS:
+            continue
+        if fixed_units % 2 == setting.holiday_target_units % 2:
+            continue
+        if not half_holidays.get(employee.id):
+            continue
+        available_auto_count = MAX_HALF_HOLIDAY_ASSIGNMENTS - len(half_holidays[employee.id])
+        if available_auto_count <= 0:
+            issues.append(
+                {
+                    "code": "HALF_HOLIDAY_PARITY_MISMATCH",
+                    "severity": "ERROR",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "current_units": setting.holiday_target_units,
+                    "fixed_units": fixed_units,
+                    "current_days": fixed_units_to_days(setting.holiday_target_units),
+                    "fixed_days": fixed_units_to_days(fixed_units),
+                    "half_holiday_requests": half_holidays[employee.id],
+                    "message": (
+                        f"{employee.name}の半日公休希望が{len(half_holidays[employee.id])}件あり、"
+                        f"上限{MAX_HALF_HOLIDAY_ASSIGNMENTS}件のため自動追加で公休単位を調整できません。"
+                    ),
+                    "suggestion": (
+                        "半日公休希望を減らすか、公休数と一致する希望へ変更してください。"
+                    ),
+                }
+            )
+            continue
+        if not employee.can_auto_half_day:
+            issues.append(
+                {
+                    "code": "HALF_HOLIDAY_AUTO_DISABLED",
+                    "severity": "ERROR",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "current_units": setting.holiday_target_units,
+                    "fixed_units": fixed_units,
+                    "current_days": fixed_units_to_days(setting.holiday_target_units),
+                    "fixed_days": fixed_units_to_days(fixed_units),
+                    "half_holiday_requests": half_holidays[employee.id],
+                    "message": (
+                        f"{employee.name}は半日出勤の自動生成が許可されていないため、"
+                        "公休0.5日分の不整合を自動補正できません。"
+                    ),
+                    "suggestion": (
+                        "職員詳細で半日出勤の自動生成を許可するか、"
+                        "早/休または休/早の希望を明示して公休単位を合わせてください。"
+                    ),
+                }
+            )
+            continue
+        candidates = auto_half_holiday_candidates(context, employee)
+        if candidates:
+            warnings.append(
+                {
+                    "code": "HALF_HOLIDAY_AUTO_REST_AVAILABLE",
+                    "severity": "WARNING",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "current_units": setting.holiday_target_units,
+                    "fixed_units": fixed_units,
+                    "current_days": fixed_units_to_days(setting.holiday_target_units),
+                    "fixed_days": fixed_units_to_days(fixed_units),
+                    "half_holiday_requests": half_holidays[employee.id],
+                    "auto_half_holiday_candidates": candidates,
+                    "message": (
+                        f"{employee.name}の半日公休希望が{len(half_holidays[employee.id])}件あり、"
+                        "生成時に未希望セルへ 早/休 または 休/早 を最小数自動配置します。"
+                    ),
+                    "suggestion": "自動生成で半日公休を最小限追加します。",
+                }
+            )
+            continue
+        issues.append(
+            {
+                "code": "HALF_HOLIDAY_PARITY_MISMATCH",
+                "severity": "ERROR",
+                "employee_id": employee.id,
+                "employee_name": employee.name,
+                "current_units": setting.holiday_target_units,
+                "fixed_units": fixed_units,
+                "current_days": fixed_units_to_days(setting.holiday_target_units),
+                "fixed_days": fixed_units_to_days(fixed_units),
+                "half_holiday_requests": half_holidays[employee.id],
+                "message": (
+                    f"{employee.name}の半日公休希望が{len(half_holidays[employee.id])}件あり、"
+                    f"公休{_days(setting.holiday_target_units)}日と一致できません。"
+                    "同月内にもう1件 早/休 または 休/早 を追加してください。"
+                ),
+                "suggestion": "同じ職員に半日公休系希望をもう1件追加してください。",
+            }
+        )
+
+    required_nights = sum(
+        count
+        for (_target_date, shift_id), count in context.staffing.items()
+        if context.shifts_by_id[shift_id].category == ShiftCategory.NIGHT
+    )
+    night_max_total = sum(
+        employee.night_max for employee in context.employees if employee.can_work_night
+    )
+    if required_nights and night_max_total < required_nights:
+        issues.append(
+            {
+                "code": "NIGHT_MAX_TOTAL_SHORTAGE",
+                "severity": "ERROR",
+                "required_count": required_nights,
+                "max_count": night_max_total,
+                "message": (
+                    f"必要な夜勤数{required_nights}回に対して、"
+                    f"夜勤最大回数の合計が{night_max_total}回しかありません。"
+                ),
+                "suggestion": f"夜勤最大回数の合計を{required_nights}回以上に変更",
+            }
+        )
+    elif required_nights and night_max_total == required_nights:
+        warnings.append(
+            {
+                "code": "NIGHT_MAX_TOTAL_TIGHT",
+                "severity": "WARNING",
+                "required_count": required_nights,
+                "max_count": night_max_total,
+                "message": (
+                    f"必要な夜勤数と夜勤最大回数の合計がどちらも{required_nights}回です。"
+                    "1回も余裕がないため、他条件と組み合わさると生成が難しくなります。"
+                ),
+            }
+        )
+
+    shifts_by_id = context.shifts_by_id
+    for requirement in part_replacement_requirements(context):
+        target_date = requirement.target_date
+        shift_id = requirement.shift_type_id
+        required_count = requirement.required_count
+        shift = shifts_by_id.get(shift_id)
+        if not shift or required_count <= 0:
+            continue
+        candidate_count = sum(
+            1
+            for employee in context.employees
+            if employee.is_available(target_date)
+            and employee_can_cover_part_replacement(employee, requirement.marker)
+            and is_shift_allowed(context, employee, target_date, shift, phase=5)
+        )
+        if candidate_count < required_count:
+            warnings.append(
+                {
+                    "code": "PART_REPLACEMENT_CANDIDATE_SHORTAGE",
+                    "severity": "WARNING",
+                    "target_date": target_date.isoformat(),
+                    "shift_type_id": shift_id,
+                    "required_count": required_count,
+                    "candidate_count": candidate_count,
+                    "message": (
+                        f"{target_date.isoformat()}の③/④不在に対する遅F補充候補が不足しています。"
+                        f"{required_count}名必要ですが、候補職員が{candidate_count}名です。"
+                    ),
+                }
+            )
+
+    request_required_codes = {
+        "EARLY_REST",
+        "REST_EARLY",
+        "PAID_EARLY",
+        "SHIFT_EARLY_REST",
+        "SHIFT_REST_EARLY",
+    }
+    for group in context.staffing_groups:
+        candidate_count = 0
+        for employee in context.employees:
+            if not employee.is_available(group.target_date):
+                continue
+            can_work_group = False
+            request = context.requests.get((employee.id, group.target_date))
+            fixed_shift_id = context.fixed_assignments.get((employee.id, group.target_date))
+            for shift_id in group.member_shift_type_ids:
+                shift = shifts_by_id[shift_id]
+                explicit_shift = (
+                    fixed_shift_id == shift.id
+                    or (
+                        request is not None
+                        and request.request_type == RequestType.SHIFT
+                        and request.shift_type_id == shift.id
+                    )
+                )
+                if (
+                    (shift.request_only or shift.code in request_required_codes)
+                    and not explicit_shift
+                    and not is_full_time_request_day_allowed_by_default(
+                        context, employee, shift
+                    )
+                ):
+                    continue
+                if is_shift_allowed(
+                    context,
+                    employee,
+                    group.target_date,
+                    shift,
+                    phase=5,
+                    request_mode=explicit_shift,
+                ):
+                    can_work_group = True
+                    break
+            if can_work_group:
+                candidate_count += 1
+        if candidate_count < group.min_count:
+            warnings.append(
+                {
+                    "code": "STAFFING_GROUP_CANDIDATE_SHORTAGE",
+                    "severity": "WARNING",
+                    "rule_id": group.rule_id,
+                    "target_date": group.target_date.isoformat(),
+                    "required_count": group.min_count,
+                    "candidate_count": candidate_count,
+                    "message": (
+                        f"{group.target_date.isoformat()} {group.name} は"
+                        f"{group.min_count}名以上必要ですが、候補職員が{candidate_count}名です。"
+                    ),
+                }
+            )
+
+    return {"issues": issues, "warnings": warnings}
+
+
+def fixed_units_to_days(units: int) -> float:
+    return units / 2
+
+
+def precheck_period(session: Session, period_id: str) -> dict[str, Any]:
+    ensure_period_employee_settings(session, period_id)
+    context = load_context(session, period_id)
+    result = precheck_context(context)
+    return {
+        **result,
+        "suggestions": suggestions_from_precheck(result["issues"]),
+    }
+
+
+def suggestions_from_precheck(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fixed_holiday_issues = [
+        issue for issue in issues if issue.get("code") == "FIXED_HOLIDAY_EXCEEDS_TARGET"
+    ]
+    suggestions: list[dict[str, Any]] = []
+    if fixed_holiday_issues:
+        suggestions.append(
+            {
+                "verified": True,
+                "message": "固定公休数に合わせて職員別公休を変更すると、この矛盾は解消します。",
+                "changes": [
+                    {
+                        "employee_id": issue["employee_id"],
+                        "employee_name": issue["employee_name"],
+                        "target_date": "",
+                        "from": f"職員別公休: {_days(int(issue['current_units']))}日",
+                        "to": f"職員別公休: {_days(int(issue['required_units']))}日へ変更",
+                        "field": "holiday_target_units",
+                        "to_units": issue["required_units"],
+                    }
+                    for issue in fixed_holiday_issues
+                ],
+            }
+        )
+    for issue in issues:
+        if issue.get("code") == "HALF_HOLIDAY_PARITY_MISMATCH":
+            suggestions.append(
+                {
+                    "verified": True,
+                    "message": (
+                        f"{issue['employee_name']}に 早/休 または 休/早 をもう1件追加すると、"
+                        "公休0.5日単位の不整合を解消できます。"
+                    ),
+                    "changes": [
+                        {
+                            "employee_id": issue["employee_id"],
+                            "employee_name": issue["employee_name"],
+                            "target_date": "",
+                            "from": "半日公休希望が奇数件",
+                            "to": "早/休 または 休/早 を1件追加",
+                            "field": "shift_request",
+                        }
+                    ],
+                }
+            )
+        if issue.get("code") == "HALF_HOLIDAY_LIMIT_EXCEEDED":
+            suggestions.append(
+                {
+                    "verified": True,
+                    "message": (
+                        f"{issue['employee_name']}の早/休・休/早を"
+                        f"合計{issue['max_count']}件以内にしてください。"
+                    ),
+                    "changes": [
+                        {
+                            "employee_id": issue["employee_id"],
+                            "employee_name": issue["employee_name"],
+                            "target_date": "",
+                            "from": f"早/休・休/早 {issue['current_count']}件",
+                            "to": f"早/休・休/早 {issue['max_count']}件以内",
+                            "field": "shift_request",
+                        }
+                    ],
+                }
+            )
+        if issue.get("code") == "MAX_CONSECUTIVE_REQUEST_EXCEEDS_LIMIT":
+            suggestions.append(
+                {
+                    "verified": True,
+                    "message": (
+                        f"{issue['employee_name']}の希望勤務が最大連勤"
+                        f"{issue['max_consecutive_days']}日を超えています。"
+                    ),
+                    "changes": [
+                        {
+                            "employee_id": issue["employee_id"],
+                            "employee_name": issue["employee_name"],
+                            "target_date": issue["end_date"],
+                            "from": (
+                                f"{issue['start_date']}〜{issue['end_date']} "
+                                f"{issue['consecutive_days']}連勤"
+                            ),
+                            "to": f"{issue['max_consecutive_days']}連勤以内に変更",
+                            "field": "shift_request",
+                        }
+                    ],
+                }
+            )
+        if issue.get("code") == "START_POST_NIGHT_PREVIOUS_FINAL_CONFLICT":
+            suggestions.append(
+                {
+                    "verified": True,
+                    "message": (
+                        f"{issue['employee_name']}の開始日明け希望は前月確定版と矛盾しています。"
+                        "前月確定版または希望を確認してください。"
+                    ),
+                    "changes": [
+                        {
+                            "employee_id": issue["employee_id"],
+                            "employee_name": issue["employee_name"],
+                            "target_date": issue["target_date"],
+                            "from": "開始日 明け希望",
+                            "to": "前月確定版と一致する希望へ変更",
+                            "field": "shift_request",
+                        }
+                    ],
+                }
+            )
+        if issue.get("code") == "NIGHT_MAX_TOTAL_SHORTAGE":
+            suggestions.append(
+                {
+                    "verified": True,
+                    "message": "夜勤最大回数の合計を必要夜勤数以上に変更してください。",
+                    "changes": [
+                        {
+                            "employee_id": "",
+                            "employee_name": "夜勤最大回数",
+                            "target_date": "",
+                            "from": f"合計: {issue['max_count']}回",
+                            "to": f"合計: {issue['required_count']}回以上へ変更",
+                            "field": "night_max",
+                        }
+                    ],
+                }
+            )
+    return suggestions[:3]
+
+
+def fixed_holiday_units_for_period(session: Session, period_id: str) -> dict[str, int]:
+    shifts = {item.id: item for item in session.scalars(select(ShiftType)).all()}
+    totals: dict[str, int] = defaultdict(int)
+    requests = session.scalars(
+        select(ShiftRequest).where(ShiftRequest.period_id == period_id)
+    ).all()
+    for request in requests:
+        if request.request_type == RequestType.OFF:
+            totals[request.employee_id] += 2
+        elif request.request_type == RequestType.SHIFT and request.shift_type_id:
+            totals[request.employee_id] += shifts[request.shift_type_id].holiday_units
+    return dict(totals)
+
+
+def fixed_paid_leave_units_for_period(session: Session, period_id: str) -> dict[str, int]:
+    shifts = {item.id: item for item in session.scalars(select(ShiftType)).all()}
+    totals: dict[str, int] = defaultdict(int)
+    requests = session.scalars(
+        select(ShiftRequest).where(ShiftRequest.period_id == period_id)
+    ).all()
+    for request in requests:
+        if request.request_type == RequestType.PAID_LEAVE:
+            shift = shifts.get(request.shift_type_id or "")
+            totals[request.employee_id] += (
+                shift.paid_leave_units if shift and shift.paid_leave_units else 2
+            )
+        elif request.request_type == RequestType.SHIFT and request.shift_type_id:
+            totals[request.employee_id] += shifts[request.shift_type_id].paid_leave_units
+    return dict(totals)
+
+
+def adjust_period_holiday_targets_to_fixed_requests(
+    session: Session, period_id: str
+) -> list[dict[str, Any]]:
+    session.flush()
+    period = session.get(SchedulePeriod, period_id)
+    if not period:
+        return []
+    employees = {item.id: item for item in session.scalars(select(Employee)).all()}
+    fixed_holidays = fixed_holiday_units_for_period(session, period_id)
+    settings = session.scalars(
+        select(PeriodEmployeeSetting).where(
+            PeriodEmployeeSetting.period_id == period_id
+        )
+    ).all()
+    adjustments: list[dict[str, Any]] = []
+    for setting in settings:
+        employee = employees.get(setting.employee_id)
+        if employee and employee.employment_type == EmploymentType.PART_TIME:
+            continue
+        fixed_units = fixed_holidays.get(setting.employee_id, 0)
+        if fixed_units <= setting.holiday_target_units:
+            continue
+        adjustments.append(
+            {
+                "employee_id": setting.employee_id,
+                "employee_name": employee.name if employee else setting.employee_id,
+                "from_units": setting.holiday_target_units,
+                "to_units": fixed_units,
+                "from_days": fixed_units_to_days(setting.holiday_target_units),
+                "to_days": fixed_units_to_days(fixed_units),
+            }
+        )
+        setting.holiday_target_units = fixed_units
+        setting.holiday_overridden = True
+    return adjustments
+
+
+def adjust_period_paid_leave_targets_to_fixed_requests(
+    session: Session, period_id: str
+) -> list[dict[str, Any]]:
+    session.flush()
+    period = session.get(SchedulePeriod, period_id)
+    if not period:
+        return []
+    employees = {item.id: item for item in session.scalars(select(Employee)).all()}
+    fixed_paid_leaves = fixed_paid_leave_units_for_period(session, period_id)
+    settings = session.scalars(
+        select(PeriodEmployeeSetting).where(
+            PeriodEmployeeSetting.period_id == period_id
+        )
+    ).all()
+    adjustments: list[dict[str, Any]] = []
+    for setting in settings:
+        fixed_units = fixed_paid_leaves.get(setting.employee_id, 0)
+        if fixed_units <= setting.paid_leave_target_units:
+            continue
+        employee = employees.get(setting.employee_id)
+        adjustments.append(
+            {
+                "employee_id": setting.employee_id,
+                "employee_name": employee.name if employee else setting.employee_id,
+                "from_units": setting.paid_leave_target_units,
+                "to_units": fixed_units,
+                "from_days": fixed_units_to_days(setting.paid_leave_target_units),
+                "to_days": fixed_units_to_days(fixed_units),
+            }
+        )
+        setting.paid_leave_target_units = fixed_units
+    return adjustments

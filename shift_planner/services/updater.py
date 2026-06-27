@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from flask import current_app
+
+from shift_planner import APP_VERSION
+
+
+def _canonical_manifest_payload(manifest: dict[str, Any]) -> bytes:
+    unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+    return json.dumps(
+        unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def verify_release_manifest(manifest: dict[str, Any], public_key_path: Path) -> None:
+    signature = manifest.get("signature")
+    if not signature:
+        raise ValueError("更新マニフェストに署名がありません")
+    public_key = serialization.load_pem_public_key(public_key_path.read_bytes())
+    if not isinstance(public_key, Ed25519PublicKey):
+        raise ValueError("更新公開鍵がEd25519ではありません")
+    public_key.verify(base64.b64decode(signature), _canonical_manifest_payload(manifest))
+
+
+def _version_key(value: str) -> tuple[int, ...]:
+    numbers = tuple(int(item) for item in re.findall(r"\d+", value))
+    if not numbers:
+        raise ValueError(f"更新バージョンが不正です: {value}")
+    return numbers
+
+
+def _safe_extract_update(archive: zipfile.ZipFile, destination: Path) -> None:
+    root = destination.resolve()
+    for item in archive.infolist():
+        if stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK:
+            raise ValueError("更新ZIPにシンボリックリンクを含めることはできません")
+        target = (root / item.filename).resolve()
+        if target != root and root not in target.parents:
+            raise ValueError(f"更新ZIPに不正なパスが含まれています: {item.filename}")
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(item) as source, target.open("wb") as output:
+            shutil.copyfileobj(source, output)
+
+
+def stage_update() -> dict[str, Any]:
+    config = current_app.config["APP_CONFIG"]
+    if not config.nas_root:
+        return {"success": False, "error": "NAS保存先が設定されていません"}
+    release_root = config.nas_root / "ShiftPlannerRelease"
+    manifest_path = release_root / "manifest.json"
+    package_path = release_root / "package.zip"
+    public_key_path = config.data_dir / "update-public-key.pem"
+    if not manifest_path.exists() or not package_path.exists():
+        return {"success": False, "error": "更新パッケージがありません"}
+    if not public_key_path.exists():
+        return {"success": False, "error": "更新公開鍵が登録されていません"}
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    verify_release_manifest(manifest, public_key_path)
+    version = str(manifest.get("version", ""))
+    if _version_key(version) <= _version_key(APP_VERSION):
+        return {
+            "success": True,
+            "update_available": False,
+            "version": version,
+            "current_version": APP_VERSION,
+        }
+    package_sha = hashlib.sha256(package_path.read_bytes()).hexdigest()
+    if package_sha != manifest.get("package_sha256"):
+        return {"success": False, "error": "更新パッケージのチェックサムが一致しません"}
+    target = config.data_dir / "updates" / version
+    temporary = target.with_name(f".{target.name}.tmp")
+    shutil.rmtree(temporary, ignore_errors=True)
+    temporary.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(package_path) as archive:
+        _safe_extract_update(archive, temporary)
+    if not (temporary / "ShiftPlanner.exe").is_file():
+        raise ValueError("更新パッケージ直下にShiftPlanner.exeがありません")
+    shutil.rmtree(target, ignore_errors=True)
+    temporary.replace(target)
+    return {
+        "success": True,
+        "update_available": True,
+        "version": version,
+        "current_version": APP_VERSION,
+        "staged_path": str(target),
+    }
+
+
+def schedule_staged_update(staged_path: Path) -> dict[str, Any]:
+    if not getattr(sys, "frozen", False):
+        return {"success": True, "scheduled": False, "reason": "development-mode"}
+    config = current_app.config["APP_CONFIG"]
+    source = staged_path.resolve()
+    updates_root = (config.data_dir / "updates").resolve()
+    if updates_root not in source.parents or not (source / "ShiftPlanner.exe").is_file():
+        return {"success": False, "scheduled": False, "error": "更新元パスが不正です"}
+    executable = Path(sys.executable).resolve()
+    target = executable.parent
+    if target.parent == target or not executable.is_file():
+        return {"success": False, "scheduled": False, "error": "インストール先が不正です"}
+
+    helper_dir = config.data_dir / "updates"
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    script_path = helper_dir / "apply-update.ps1"
+    log_path = helper_dir / "apply-update.log"
+    script_path.write_text(
+        """param(
+  [int]$ParentPid,
+  [string]$Source,
+  [string]$Target,
+  [string]$ExecutableName,
+  [string]$LogPath
+)
+$ErrorActionPreference = "Stop"
+$backup = "$Target.previous"
+$temporary = "$Target.updating"
+try {
+  Wait-Process -Id $ParentPid -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
+  New-Item -ItemType Directory -Path $temporary | Out-Null
+  Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $temporary -Recurse -Force
+  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+  if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $backup }
+  Move-Item -LiteralPath $temporary -Destination $Target
+  Start-Process -FilePath (Join-Path $Target $ExecutableName) -WindowStyle Hidden
+  "Update applied: $(Get-Date -Format o)" | Set-Content -LiteralPath $LogPath -Encoding UTF8
+} catch {
+  $_ | Out-String | Set-Content -LiteralPath $LogPath -Encoding UTF8
+  if (-not (Test-Path -LiteralPath $Target) -and (Test-Path -LiteralPath $backup)) {
+    Move-Item -LiteralPath $backup -Destination $Target
+  }
+  exit 1
+}
+""",
+        encoding="utf-8",
+    )
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "DETACHED_PROCESS", 0
+    )
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-ParentPid",
+            str(os.getpid()),
+            "-Source",
+            str(source),
+            "-Target",
+            str(target),
+            "-ExecutableName",
+            executable.name,
+            "-LogPath",
+            str(log_path),
+        ],
+        close_fds=True,
+        creationflags=creation_flags,
+    )
+    return {"success": True, "scheduled": True, "target": str(target)}

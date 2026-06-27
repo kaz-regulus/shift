@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="ブーケ シフト自動生成・編集アプリ">
+    <meta name="robots" content="noindex,nofollow">
+    <meta name="theme-color" content="#0f172a">
+    <title>シフト生成アプリ</title>
+    <link rel="icon" href="{{ url_for('static', filename='icons/app.png') }}" type="image/png">
+    <link rel="stylesheet" href="{{ url_for('static', filename='build/app.css', v=asset_version) }}">
+    <script src="{{ url_for('static', filename='build/app.js', v=asset_version) }}" defer></script>
+  </head>
+  <body class="bg-slate-100 text-slate-950">
+    <a href="#main-content" class="skip-link">本文へ移動</a>
+    <div id="app-shell" class="app-shell">
+      <header class="app-header">
+        <button id="sidebar-toggle" type="button" class="icon-button" aria-controls="app-sidebar" aria-expanded="true" aria-label="メニューを折り畳む">☰</button>
+        <div class="min-w-0">
+          <p class="text-xs text-slate-400">ブーケ</p>
+          <h1 class="truncate text-base font-semibold">シフト生成アプリ</h1>
+        </div>
+        <div class="ml-auto flex items-center gap-3">
+          <span id="global-dirty-count" class="status-chip" aria-live="polite">未保存 0</span>
+          <span id="connection-status" class="status-chip" role="status">接続確認中</span>
+        </div>
+      </header>
+
+      <aside id="app-sidebar" class="app-sidebar">
+        <nav aria-label="主機能">
+          <ul class="space-y-1">
+            <li><button class="nav-button" data-view="dashboard"><span class="nav-icon">概</span><span class="nav-label">概要</span></button></li>
+            <li><button class="nav-button" data-view="schedule"><span class="nav-icon">表</span><span class="nav-label">シフト作成</span></button></li>
+            <li><button class="nav-button" data-view="employees"><span class="nav-icon">職</span><span class="nav-label">職員</span></button></li>
+            <li><button class="nav-button" data-view="shifts"><span class="nav-icon">勤</span><span class="nav-label">勤務区分</span></button></li>
+            <li><button class="nav-button" data-view="staffing"><span class="nav-icon">数</span><span class="nav-label">必要人数</span></button></li>
+            <li><button class="nav-button" data-view="operations"><span class="nav-icon">管</span><span class="nav-label">保存・同期</span></button></li>
+          </ul>
+        </nav>
+      </aside>
+
+      <main id="main-content" tabindex="-1" class="app-main">
+        <div id="global-message" class="mb-3 hidden rounded-md border px-4 py-3 text-sm" aria-live="polite"></div>
+        {% include "partials/dashboard.html" %}
+        {% include "partials/schedule.html" %}
+        {% include "partials/employees.html" %}
+        {% include "partials/shifts.html" %}
+        {% include "partials/staffing.html" %}
+        {% include "partials/operations.html" %}
+      </main>
+    </div>
+    {% include "partials/dialogs.html" %}
+  </body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "shift-planner-ui",
+  "private": true,
+  "scripts": {
+    "build": "npm run build:css && npm run build:js",
+    "build:css": "tailwindcss -i frontend/app.css -o shift_planner/static/build/app.css --minify",
+    "build:js": "esbuild frontend/app.ts --bundle --minify --target=es2022 --outfile=shift_planner/static/build/app.js",
+    "watch:css": "tailwindcss -i frontend/app.css -o shift_planner/static/build/app.css --watch",
+    "watch:js": "esbuild frontend/app.ts --bundle --sourcemap --target=es2022 --outfile=shift_planner/static/build/app.js --watch",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@tailwindcss/forms": "^0.5.10",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.1",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.8"
+  }
+}

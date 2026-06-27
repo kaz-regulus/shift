@@ -1,0 +1,573 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    @apply h-full;
+  }
+
+  body {
+    @apply overflow-hidden;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-blue-600 ring-offset-2;
+  }
+
+  h1,
+  h2,
+  h3 {
+    @apply text-balance;
+  }
+
+  p {
+    @apply text-pretty;
+  }
+}
+
+@layer components {
+  .skip-link {
+    @apply fixed left-4 top-4 z-50 -translate-y-24 rounded-md bg-white px-4 py-2 text-sm font-medium text-slate-950 shadow-md focus:translate-y-0;
+  }
+
+  .nav-button {
+    @apply flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm font-medium text-slate-700 hover:bg-slate-100;
+  }
+
+  .nav-button.is-active {
+    @apply bg-blue-50 text-blue-800;
+  }
+
+  .panel {
+    @apply rounded-lg border border-slate-200 bg-white p-5 shadow-sm;
+  }
+
+  .compact-panel {
+    @apply p-4;
+  }
+
+  .metric-card {
+    @apply rounded-lg border border-slate-200 bg-white p-5 shadow-sm;
+  }
+
+  .metric-card h3 {
+    @apply text-sm font-medium text-slate-600;
+  }
+
+  .metric-value {
+    @apply mt-2 text-3xl font-semibold tabular-nums;
+  }
+
+  .field-label {
+    @apply mb-1 block text-sm font-medium text-slate-700;
+  }
+
+  .field-input {
+    @apply block w-full rounded-md border-slate-300 bg-white text-sm shadow-sm focus:border-blue-600 focus:ring-blue-600;
+  }
+
+  .field-error {
+    @apply text-sm font-medium text-red-700;
+  }
+
+  .checkbox-row {
+    @apply flex items-start gap-2 text-sm text-slate-700;
+  }
+
+  .checkbox-row input {
+    @apply mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600;
+  }
+
+  .button-primary {
+    @apply inline-flex min-h-10 items-center justify-center rounded-md bg-blue-700 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-400;
+  }
+
+  .button-secondary {
+    @apply inline-flex min-h-10 items-center justify-center rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 shadow-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:text-slate-400;
+  }
+
+  .button-secondary.is-active {
+    @apply border-blue-700 bg-blue-50 text-blue-800;
+  }
+
+  .button-danger {
+    @apply inline-flex min-h-10 items-center justify-center rounded-md bg-red-700 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-red-800 disabled:cursor-not-allowed disabled:bg-slate-400;
+  }
+
+  .icon-button {
+    @apply inline-flex size-10 items-center justify-center rounded-md border border-slate-700 bg-slate-800 text-white hover:bg-slate-700;
+  }
+
+  .empty-state {
+    @apply rounded-lg border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600;
+  }
+
+  .table-scroll {
+    @apply max-w-full overflow-auto;
+  }
+
+  .data-table {
+    @apply min-w-full border-separate border-spacing-0 text-sm;
+  }
+
+  .data-table th {
+    @apply sticky top-0 z-10 whitespace-nowrap border-b border-slate-300 bg-slate-100 px-3 py-2 text-left font-semibold text-slate-700;
+  }
+
+  .data-table td {
+    @apply whitespace-nowrap border-b border-slate-200 px-3 py-2 align-middle;
+  }
+
+  .employee-master-layout .editable-table th,
+  .employee-master-layout .editable-table td {
+    @apply text-center;
+  }
+
+  .shift-master-layout .editable-table th,
+  .shift-master-layout .editable-table td {
+    @apply text-center;
+  }
+
+  .employee-master-layout .employee-sort-cell {
+    @apply justify-center;
+  }
+
+  .shift-master-layout .employee-sort-cell {
+    @apply justify-center;
+  }
+
+  .grid-cell {
+    @apply size-10 rounded border border-transparent text-xs font-semibold tabular-nums hover:border-blue-500 focus:border-blue-700;
+  }
+
+  .shift-EARLY { @apply bg-amber-100 text-amber-950; }
+  .shift-DAY { @apply bg-sky-100 text-sky-950; }
+  .shift-LATE { @apply bg-orange-100 text-orange-950; }
+  .shift-NIGHT { @apply bg-slate-800 text-white; }
+  .shift-POST_NIGHT { @apply bg-slate-300 text-slate-950; }
+  .shift-REST { @apply bg-emerald-100 text-emerald-950; }
+  .shift-PAID_LEAVE { @apply bg-teal-100 text-teal-950; }
+  .shift-ABSENCE { @apply border-red-700 bg-red-100 text-red-950; }
+  .shift-OTHER, .shift-TRAINING, .shift-TRAVEL { @apply bg-slate-100 text-slate-900; }
+
+  .dialog-panel {
+    @apply m-auto w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 text-slate-950 shadow-xl backdrop:bg-slate-950/50;
+  }
+
+  .app-shell {
+    @apply grid h-dvh grid-cols-[14rem_minmax(0,1fr)] grid-rows-[3.75rem_minmax(0,1fr)];
+  }
+
+  .app-header {
+    @apply col-span-2 flex items-center gap-3 border-b border-slate-800 bg-slate-900 px-4 text-white;
+  }
+
+  .app-sidebar {
+    @apply overflow-y-auto border-r border-slate-200 bg-white p-3;
+  }
+
+  .app-sidebar.is-collapsed {
+    @apply w-16;
+  }
+
+  .app-sidebar.is-collapsed .nav-label {
+    @apply sr-only;
+  }
+
+  .app-sidebar.is-collapsed .nav-button {
+    @apply justify-center px-2;
+  }
+
+  .app-shell:has(.app-sidebar.is-collapsed) {
+    @apply grid-cols-[4rem_minmax(0,1fr)];
+  }
+
+  .nav-icon {
+    @apply inline-flex size-7 shrink-0 items-center justify-center rounded bg-slate-100 text-xs font-bold text-slate-600;
+  }
+
+  .app-main {
+    @apply flex min-w-0 flex-col overflow-auto p-5;
+    font-size: 0;
+  }
+
+  .app-main > * {
+    font-size: 1rem;
+  }
+
+  .page-heading {
+    @apply mb-4 flex flex-wrap items-end justify-between gap-4;
+  }
+
+  .page-heading h2 {
+    @apply text-2xl font-semibold;
+  }
+
+  .page-heading p {
+    @apply mt-1 text-sm text-slate-600;
+  }
+
+  .status-chip {
+    @apply inline-flex min-h-8 items-center rounded-md bg-slate-800 px-3 py-1 text-xs font-medium text-slate-100 tabular-nums;
+  }
+
+  .employee-flag-badge {
+    @apply inline-flex min-h-7 min-w-10 items-center justify-center rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-500;
+  }
+
+  .employee-flag-badge.is-enabled {
+    @apply bg-emerald-100 text-emerald-800;
+  }
+
+  .flag-badge {
+    @apply inline-flex min-h-7 min-w-10 items-center justify-center rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-500;
+  }
+
+  .flag-badge.is-enabled {
+    @apply bg-emerald-100 text-emerald-800;
+  }
+
+  .flag-badge.is-active {
+    @apply bg-blue-100 text-blue-800;
+  }
+
+  .employee-sort-cell {
+    @apply flex items-center gap-2;
+  }
+
+  .employee-drag-handle {
+    @apply inline-flex size-8 cursor-grab items-center justify-center rounded-md border border-slate-300 bg-white text-sm font-semibold text-slate-600 shadow-sm hover:border-blue-500 hover:text-blue-700 active:cursor-grabbing;
+  }
+
+  .editable-table tr.is-sortable td {
+    @apply select-none;
+  }
+
+  .editable-table tr.is-dragging td {
+    @apply bg-slate-100 opacity-60;
+  }
+
+  .editable-table tr.is-drop-before td {
+    @apply border-t-2 border-t-blue-700;
+  }
+
+  .editable-table tr.is-drop-after td {
+    @apply border-b-2 border-b-blue-700;
+  }
+
+  .filter-bar {
+    @apply flex flex-wrap items-end gap-3 rounded-lg border border-slate-200 bg-white p-3 shadow-sm;
+  }
+
+  .filter-bar label,
+  .toolbar-form label,
+  .sticky-action-bar label,
+  .grid-toolbar label,
+  .detail-panel label {
+    @apply text-xs font-medium text-slate-700;
+  }
+
+  .toolbar-form {
+    @apply flex flex-wrap items-end gap-2;
+  }
+
+  .sticky-action-bar {
+    @apply sticky top-0 z-30 flex flex-wrap items-end gap-2 rounded-lg border border-slate-300 bg-white/95 p-3 shadow-sm backdrop-blur;
+  }
+
+  .master-layout {
+    @apply grid min-h-[28rem] grid-cols-[minmax(0,1fr)_20rem] gap-4;
+  }
+
+  .employee-master-layout {
+    @apply grid-cols-[minmax(0,1fr)_24rem];
+  }
+
+  .master-table-wrap {
+    @apply max-h-[calc(100vh-15rem)] min-w-0 overflow-auto rounded-lg border border-slate-200 bg-white;
+  }
+
+  .detail-panel {
+    @apply sticky top-0 self-start rounded-lg border border-slate-200 bg-white p-4 shadow-sm;
+  }
+
+  .employee-master-layout .detail-panel {
+    @apply max-h-[calc(100vh-15rem)] overflow-y-auto;
+  }
+
+  .detail-panel h3 {
+    @apply mb-3 font-semibold;
+  }
+
+  .editable-table input,
+  .editable-table select {
+    @apply min-w-20 rounded border-slate-300 bg-white px-2 py-1 text-sm focus:border-blue-600 focus:ring-blue-600;
+  }
+
+  .editable-table input[type="checkbox"] {
+    @apply min-w-0 rounded border-slate-300 text-blue-700;
+  }
+
+  .editable-table tr.is-current td {
+    @apply bg-blue-100;
+  }
+
+  .editable-table tr.is-current {
+    @apply outline outline-2 outline-blue-600;
+  }
+
+  .selection-cell {
+    @apply min-w-14 text-xs font-semibold text-slate-500;
+  }
+
+  .editable-table tr.is-current .selection-cell {
+    @apply text-blue-800;
+  }
+
+  .grid-toolbar {
+    @apply flex flex-wrap items-end gap-2;
+  }
+
+  .grid-toolbar > div:first-child {
+    @apply mr-auto;
+  }
+
+  .grid-toolbar h3 {
+    @apply font-semibold;
+  }
+
+  .grid-toolbar p {
+    @apply mt-0.5 text-xs text-slate-600;
+  }
+
+  .excel-grid-scroll {
+    @apply max-h-[calc(100vh-19rem)] overflow-auto rounded-md border border-slate-300 bg-white;
+  }
+
+  .excel-grid {
+    @apply border-separate border-spacing-0 text-xs;
+    table-layout: fixed;
+    --shift-grid-day-width: 3.5rem;
+  }
+
+  .excel-grid thead th:not(.excel-grid-corner),
+  .excel-grid tbody td {
+    width: var(--shift-grid-day-width);
+    min-width: var(--shift-grid-day-width);
+    max-width: var(--shift-grid-day-width);
+  }
+
+  .excel-grid thead th {
+    @apply sticky top-0 z-20 min-w-12 whitespace-pre-line border-b border-r border-slate-300 bg-slate-100 px-2 py-2 text-center font-semibold;
+  }
+
+  .excel-grid tbody th {
+    @apply sticky left-0 z-10 min-w-36 border-b border-r border-slate-300 bg-white px-2 py-1 text-left font-semibold;
+  }
+
+  .excel-grid tbody th small {
+    @apply block font-normal text-slate-500;
+  }
+
+  .external-night-leader-row th {
+    @apply sticky left-0 z-10 min-w-36 border-b border-r border-slate-300 bg-slate-50 px-2 py-1 text-left font-semibold text-slate-900;
+  }
+
+  .external-night-leader-cell {
+    @apply min-w-12 border-b border-r border-slate-200 bg-white p-0.5;
+    width: var(--shift-grid-day-width);
+    min-width: var(--shift-grid-day-width);
+    max-width: var(--shift-grid-day-width);
+  }
+
+  .external-night-leader-input {
+    @apply h-8 w-full min-w-0 border-0 border-b border-transparent bg-transparent px-1 text-center text-xs font-semibold text-slate-950 shadow-none placeholder:text-slate-500 focus:border-blue-600 focus:bg-blue-50 focus:ring-0;
+  }
+
+  .external-night-leader-value {
+    @apply flex h-8 w-full items-center justify-center px-1 text-center text-xs font-semibold text-slate-950;
+  }
+
+  .schedule-workbench {
+    @apply grid items-start gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)];
+  }
+
+  .schedule-grid-pane {
+    @apply min-w-0;
+  }
+
+  .schedule-summary-panel {
+    @apply max-h-[calc(100vh-19rem)] overflow-auto rounded-md border border-slate-300 bg-white;
+  }
+
+  .schedule-summary-empty {
+    @apply p-4 text-sm text-slate-600;
+  }
+
+  .schedule-summary-header {
+    @apply sticky top-0 z-20 border-b border-slate-300 bg-slate-100 px-3 py-2;
+  }
+
+  .schedule-summary-header h4 {
+    @apply text-sm font-semibold text-slate-800;
+  }
+
+  .schedule-summary-header p {
+    @apply mt-0.5 text-xs text-slate-600;
+  }
+
+  .schedule-summary-table {
+    @apply min-w-full border-separate border-spacing-0 text-xs;
+  }
+
+  .schedule-summary-table th {
+    @apply sticky top-[3.25rem] z-10 whitespace-nowrap border-b border-r border-slate-300 bg-slate-50 px-2 py-2 text-center font-semibold text-slate-700;
+  }
+
+  .schedule-summary-table th:first-child {
+    @apply left-0 z-20 min-w-32 text-left;
+  }
+
+  .schedule-summary-table td {
+    @apply whitespace-nowrap border-b border-r border-slate-200 px-2 py-1 text-center tabular-nums;
+  }
+
+  .schedule-summary-table tbody th {
+    @apply sticky left-0 z-10 border-b border-r border-slate-300 bg-white px-2 py-1 text-left font-semibold text-slate-800;
+  }
+
+  .schedule-daily-count-panel {
+    @apply rounded-md border border-slate-300 bg-white;
+  }
+
+  .schedule-daily-count-empty {
+    @apply p-3 text-sm text-slate-600;
+  }
+
+  .schedule-daily-count-header {
+    @apply border-b border-slate-300 bg-slate-100 px-3 py-2;
+  }
+
+  .schedule-daily-count-header h4 {
+    @apply text-sm font-semibold text-slate-800;
+  }
+
+  .schedule-daily-count-header p {
+    @apply mt-0.5 text-xs text-slate-600;
+  }
+
+  .schedule-daily-count-scroll {
+    @apply overflow-auto;
+  }
+
+  .schedule-daily-count-table {
+    @apply min-w-full border-separate border-spacing-0 text-xs;
+  }
+
+  .schedule-daily-count-table th {
+    @apply whitespace-pre-line border-b border-r border-slate-300 bg-slate-50 px-2 py-2 text-center font-semibold text-slate-700;
+  }
+
+  .schedule-daily-count-table th:first-child {
+    @apply sticky left-0 z-10 min-w-20 text-left;
+  }
+
+  .schedule-daily-count-table td {
+    @apply whitespace-nowrap border-b border-r border-slate-200 px-2 py-1 text-center tabular-nums;
+  }
+
+  .schedule-daily-count-table tbody th {
+    @apply sticky left-0 z-10 border-b border-r border-slate-300 bg-white px-2 py-1 text-left font-semibold text-slate-800;
+  }
+
+  .schedule-daily-count-table .is-saturday {
+    @apply bg-sky-50 text-sky-900;
+  }
+
+  .schedule-daily-count-table .is-sunday {
+    @apply bg-rose-50 text-rose-900;
+  }
+
+  .excel-grid-corner {
+    @apply sticky left-0 z-30 min-w-36 text-left;
+  }
+
+  .excel-grid td {
+    @apply border-b border-r border-slate-200 p-0;
+  }
+
+  .excel-grid td.is-highlighted {
+    @apply bg-blue-50;
+  }
+
+  .excel-grid td.is-selected {
+    @apply bg-blue-100;
+    box-shadow: inset 0 0 0 1px rgb(37 99 235);
+  }
+
+  .excel-grid-cell {
+    @apply relative flex h-9 w-full min-w-0 max-w-full items-center justify-center overflow-hidden text-ellipsis whitespace-nowrap px-1 text-center font-semibold tabular-nums;
+  }
+
+  .excel-grid td.is-highlighted .excel-grid-cell {
+    @apply text-blue-950;
+  }
+
+  .excel-grid td.is-changed-from-parent {
+    @apply bg-orange-100;
+  }
+
+  .excel-grid td.is-changed-from-parent .excel-grid-cell {
+    @apply text-orange-950;
+  }
+
+  .excel-grid td.is-readonly {
+    @apply bg-slate-100;
+  }
+
+  .excel-grid td.is-readonly .excel-grid-cell {
+    @apply cursor-not-allowed text-slate-400;
+  }
+
+  .excel-grid-editor {
+    @apply h-9 w-full min-w-0 max-w-full border-0 bg-white px-1 text-center text-xs font-semibold tabular-nums shadow-none ring-2 ring-inset ring-blue-600 focus:ring-2 focus:ring-blue-700;
+    box-sizing: border-box;
+  }
+
+  .fixed-mark {
+    @apply absolute right-0.5 top-0.5 size-1.5 rounded-full bg-blue-700;
+  }
+
+  .excel-grid .is-saturday {
+    @apply bg-sky-50 text-sky-900;
+  }
+
+  .excel-grid .is-sunday {
+    @apply bg-rose-50 text-rose-900;
+  }
+
+  .grid-status {
+    @apply sticky bottom-0 z-20 mt-2 rounded bg-slate-900 px-3 py-2 text-xs text-white tabular-nums;
+  }
+
+}
+
+@media (max-width: 900px) {
+  .master-layout {
+    @apply grid-cols-1;
+  }
+
+  .detail-panel {
+    @apply static;
+  }
+
+  .employee-master-layout .detail-panel {
+    @apply max-h-none overflow-visible;
+  }
+
+  .schedule-workbench {
+    @apply grid-cols-1;
+  }
+}

@@ -1,0 +1,63 @@
+<section data-panel="staffing" aria-labelledby="staffing-title" hidden>
+  <div class="page-heading">
+    <div>
+      <h2 id="staffing-title">必要人数</h2>
+      <p>勤務グループ人数を管理する画面です。勤務区分ごとの完全一致人数は使用しません。</p>
+    </div>
+  </div>
+
+  <div class="filter-bar">
+    <label>対象勤務<select id="staffing-shift-filter" class="field-input"><option value="">すべて</option></select></label>
+    <label>曜日<select id="staffing-weekday-filter" class="field-input"><option value="">すべて</option><option value="0">月</option><option value="1">火</option><option value="2">水</option><option value="3">木</option><option value="4">金</option><option value="5">土</option><option value="6">日</option></select></label>
+    <label>適用状態<select id="staffing-active-filter" class="field-input"><option value="">すべて</option><option value="true">適用中</option><option value="false">適用停止</option></select></label>
+  </div>
+
+  <section id="staffing-group-section" class="panel compact-panel mt-3" aria-labelledby="staffing-group-title">
+    <div class="grid-toolbar">
+      <div>
+        <h3 id="staffing-group-title">勤務グループ人数</h3>
+        <p>複数の勤務をまとめて、曜日ごとの合計下限人数を指定します。</p>
+      </div>
+      <div class="flex gap-2">
+        <span id="staffing-group-dirty" class="status-chip">未保存 0</span>
+        <button id="staffing-group-reset" type="button" class="button-secondary">全取消</button>
+        <button id="staffing-group-save" type="button" class="button-primary">グループを保存</button>
+      </div>
+    </div>
+
+    <div id="staffing-group-duplicate-warning" class="mt-3 hidden rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950" role="alert"></div>
+    <div class="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3">
+      <h4 class="text-sm font-semibold text-slate-800">勤務グループを追加</h4>
+      <div class="mt-3 flex items-start gap-3 overflow-x-auto pb-1">
+        <label class="min-w-48 shrink-0">名称<input id="staffing-group-add-name" type="text" class="field-input" value="新規勤務グループ"></label>
+        <div class="min-w-64 shrink-0">
+          <label>対象勤務</label>
+          <div class="mt-1 flex gap-2">
+            <select id="staffing-group-add-shift-select" class="field-input"></select>
+            <button id="staffing-group-add-shift" type="button" class="button-secondary shrink-0">追加</button>
+          </div>
+          <div id="staffing-group-add-shift-list" class="mt-2 flex flex-wrap gap-2"></div>
+        </div>
+        <div id="staffing-group-add-weekday-wrap" class="min-w-56 shrink-0">
+          <label>曜日</label>
+          <div class="mt-1 flex gap-2">
+            <select id="staffing-group-add-weekday-select" class="field-input"></select>
+            <button id="staffing-group-add-weekday" type="button" class="button-secondary shrink-0">追加</button>
+          </div>
+          <div id="staffing-group-add-weekday-list" class="mt-2 flex flex-wrap gap-2"></div>
+        </div>
+        <label class="min-w-28 shrink-0">下限人数<input id="staffing-group-add-min-count" type="number" min="0" max="99" value="1" class="field-input"></label>
+        <label class="min-w-36 shrink-0">適用状態<select id="staffing-group-add-active" class="field-input"><option value="true">適用中</option><option value="false">適用停止</option></select></label>
+        <button id="staffing-group-add" type="button" class="button-secondary mt-6 shrink-0">勤務グループを追加</button>
+      </div>
+    </div>
+
+    <div class="master-table-wrap mt-3">
+      <table class="data-table editable-table">
+        <thead><tr><th>名称</th><th>対象勤務</th><th>曜日</th><th>下限人数</th><th>適用状態</th><th>削除</th></tr></thead>
+        <tbody id="staffing-group-table-body"></tbody>
+      </table>
+    </div>
+    <p id="staffing-group-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  </section>
+</section>

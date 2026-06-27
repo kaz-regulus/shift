@@ -1,0 +1,266 @@
+<section data-panel="employees" aria-labelledby="employees-title" hidden>
+  <div class="page-heading">
+    <div>
+      <h2 id="employees-title">職員</h2>
+      <p>生成対象、夜勤権限、応援可否、禁止設定、曜日既定を管理します。</p>
+    </div>
+    <div class="flex gap-2">
+      <button id="employee-add" type="button" class="button-secondary">職員追加</button>
+      <button id="employee-sort-toggle" type="button" class="button-secondary" aria-pressed="false">並べ替え</button>
+      <button id="employee-reset" type="button" class="button-secondary">全取消</button>
+      <button id="employee-save" type="button" class="button-primary">まとめて保存</button>
+    </div>
+  </div>
+
+  <div class="filter-bar">
+    <label>検索<input id="employee-search" type="search" class="field-input" placeholder="氏名"></label>
+    <label>所属
+      <select id="employee-floor-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="3F">3階</option>
+        <option value="4F">4階</option>
+        <option value="COMMON">共通</option>
+        <option value="NONE">指定なし</option>
+      </select>
+    </label>
+    <label>雇用
+      <select id="employee-employment-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="FULL_TIME">正社員</option>
+        <option value="PART_TIME">パート</option>
+      </select>
+    </label>
+    <label>生成対象
+      <select id="employee-active-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">対象</option>
+        <option value="false">対象外</option>
+      </select>
+    </label>
+    <label>在籍
+      <select id="employee-tenure-filter" class="field-input">
+        <option value="current" selected>在籍中</option>
+        <option value="retired">退職済み</option>
+        <option value="">すべて</option>
+      </select>
+    </label>
+    <label>夜勤
+      <select id="employee-night-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">可</option>
+        <option value="false">不可</option>
+      </select>
+    </label>
+    <label>ヤ
+      <select id="employee-leader-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">可</option>
+        <option value="false">不可</option>
+      </select>
+    </label>
+    <label>明早
+      <select id="employee-after-night-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">可</option>
+        <option value="false">不可</option>
+      </select>
+    </label>
+    <label>応援
+      <select id="employee-support-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">可</option>
+        <option value="false">不可</option>
+      </select>
+    </label>
+    <label>バイト
+      <select id="employee-extra-early-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">可</option>
+        <option value="false">不可</option>
+      </select>
+    </label>
+    <label>禁止
+      <select id="employee-restriction-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">有</option>
+        <option value="false">無</option>
+      </select>
+    </label>
+    <label>既定
+      <select id="employee-default-filter" class="field-input">
+        <option value="">すべて</option>
+        <option value="true">有</option>
+        <option value="false">無</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="master-layout employee-master-layout mt-3">
+    <div class="master-table-wrap">
+      <table class="data-table editable-table">
+        <thead>
+          <tr>
+            <th><span class="sr-only">並べ替え</span></th>
+            <th>氏名</th>
+            <th>所属</th>
+            <th>雇用</th>
+            <th>生成</th>
+            <th>夜勤</th>
+            <th>ヤ</th>
+            <th>明早</th>
+            <th>応援</th>
+            <th>バイト</th>
+            <th>夜勤回数</th>
+            <th>禁止</th>
+            <th>既定</th>
+          </tr>
+        </thead>
+        <tbody id="employee-table-body"></tbody>
+      </table>
+    </div>
+
+    <aside id="employee-detail" class="detail-panel" aria-labelledby="employee-detail-title">
+      <h3 id="employee-detail-title">詳細設定</h3>
+      <p id="employee-detail-empty" class="text-sm text-slate-600">職員を選択してください。</p>
+      <div id="employee-detail-fields" class="space-y-3" hidden>
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">基本情報</h4>
+          <div class="mt-2 grid grid-cols-3 gap-2">
+            <label class="col-span-3">氏名<input id="employee-basic-name" type="text" class="field-input"></label>
+            <label>所属<select id="employee-basic-floor" class="field-input"></select></label>
+            <label>雇用<select id="employee-basic-employment" class="field-input"></select></label>
+            <label>生成対象<select id="employee-basic-active" class="field-input">
+              <option value="true">対象</option>
+              <option value="false">対象外</option>
+            </select></label>
+          </div>
+        </section>
+
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">勤務条件</h4>
+          <div class="mt-2 grid grid-cols-3 gap-2">
+            <label>夜勤最小<input id="employee-night-min" type="number" min="0" class="field-input"></label>
+            <label>夜勤目標<input id="employee-night-target" type="number" min="0" class="field-input"></label>
+            <label>夜勤最大<input id="employee-night-max" type="number" min="0" class="field-input"></label>
+          </div>
+          <div class="mt-3 space-y-2">
+            <label class="checkbox-row"><input id="employee-can-night" type="checkbox">夜勤</label>
+            <label class="checkbox-row"><input id="employee-can-lead-night" type="checkbox">夜勤リーダー可</label>
+            <label class="checkbox-row"><input id="employee-can-after-night" type="checkbox">明け翌日の希望出勤を許可</label>
+            <label class="checkbox-row"><input id="employee-cross-floor" type="checkbox">所属外応援を自動配置で許可</label>
+            <label class="checkbox-row"><input id="employee-can-extra-early" type="checkbox">バイト早出を許可</label>
+            <label class="checkbox-row"><input id="employee-can-auto-half-day" type="checkbox">半日出勤の自動生成を許可</label>
+            <label class="checkbox-row"><input id="employee-excluded-from-staffing-count" type="checkbox">必須人数にカウントしない</label>
+          </div>
+          <div class="mt-3 grid grid-cols-2 gap-2">
+            <label>バイト早出最大<input id="employee-extra-early-max" type="number" min="1" class="field-input"></label>
+            <label>最大連勤<input id="employee-max-consecutive" type="number" min="1" max="14" class="field-input" placeholder="期間既定"></label>
+            <label>既定公休<input id="employee-default-holiday" type="number" min="0" max="31" step="0.5" class="field-input"><span class="block text-xs text-slate-500">パート職員は生成時に公休日数の完全一致へ使いません。</span></label>
+            <label>既定有休<input id="employee-default-paid" type="number" min="0" max="31" step="0.5" class="field-input"></label>
+          </div>
+        </section>
+
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">禁止設定</h4>
+          <p class="text-xs text-slate-600">所属フロアの標準許可に対して、職員ごとの禁止条件を追加します。</p>
+
+          <div class="mt-2">
+            <label class="block">勤務種禁止
+              <select id="employee-shift-ban-add-select" class="field-input"></select>
+            </label>
+            <p class="text-xs text-slate-600">勤務区分または勤務分類を選択して禁止できます。</p>
+            <button id="employee-add-shift-ban" type="button" class="button-secondary mt-2">勤務種禁止を追加</button>
+            <div id="employee-shift-ban-list" class="mt-2 space-y-2"></div>
+          </div>
+
+          <div class="mt-3">
+            <div class="font-medium">前勤務 → 後勤務の組み合わせ禁止</div>
+            <div id="employee-sequence-ban-list" class="space-y-2"></div>
+            <div class="mt-2 grid grid-cols-2 gap-2">
+              <select id="employee-sequence-before" class="field-input" aria-label="前勤務"></select>
+              <select id="employee-sequence-after" class="field-input" aria-label="後勤務"></select>
+            </div>
+            <button id="employee-add-sequence-ban" type="button" class="button-secondary mt-2">組み合わせ禁止を追加</button>
+          </div>
+
+          <div class="mt-3">
+            <div class="font-medium">曜日別勤務種禁止</div>
+            <div id="employee-weekday-ban-list" class="space-y-2"></div>
+            <div class="mt-2 grid grid-cols-3 gap-2">
+              <select id="employee-weekday-ban-nth" class="field-input" aria-label="第何週">
+                <option value="0">すべて</option>
+                <option value="1">第1</option>
+                <option value="2">第2</option>
+                <option value="3">第3</option>
+                <option value="4">第4</option>
+                <option value="5">第5</option>
+              </select>
+              <select id="employee-weekday-ban-weekday" class="field-input" aria-label="曜日">
+                <option value="0">月</option>
+                <option value="1">火</option>
+                <option value="2">水</option>
+                <option value="3">木</option>
+                <option value="4">金</option>
+                <option value="5">土</option>
+                <option value="6">日</option>
+              </select>
+              <select id="employee-weekday-ban-shift" class="field-input" aria-label="選択"></select>
+            </div>
+            <button id="employee-add-weekday-ban" type="button" class="button-secondary mt-2">曜日禁止を追加</button>
+          </div>
+        </section>
+
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">曜日既定</h4>
+          <p class="text-xs text-slate-600">対象期間作成時に、曜日ごとの既定希望として反映します。正社員・パートのどちらにも使用できます。空欄は自動入力しません。</p>
+          <div id="employee-part-weekly-defaults" class="grid grid-cols-2 gap-2"></div>
+
+          <div class="mt-4 border-t border-slate-200 pt-3">
+            <div class="font-medium">曜日別勤務種既定</div>
+            <p class="text-xs text-slate-600">第1〜第5の曜日だけ、通常の曜日既定を上書きします。空欄を選ぶと、その日の通常曜日既定を自動入力しません。</p>
+            <div id="employee-part-nth-default-list" class="mt-2 space-y-2"></div>
+            <div class="mt-2 grid grid-cols-3 gap-2">
+              <select id="employee-part-nth-default-nth" class="field-input" aria-label="第何週">
+                <option value="1">第1</option>
+                <option value="2">第2</option>
+                <option value="3">第3</option>
+                <option value="4">第4</option>
+                <option value="5">第5</option>
+              </select>
+              <select id="employee-part-nth-default-weekday" class="field-input" aria-label="曜日">
+                <option value="0">月</option>
+                <option value="1">火</option>
+                <option value="2">水</option>
+                <option value="3">木</option>
+                <option value="4">金</option>
+                <option value="5">土</option>
+                <option value="6">日</option>
+              </select>
+              <select id="employee-part-nth-default-value" class="field-input" aria-label="勤務選択"></select>
+            </div>
+            <button id="employee-add-part-nth-default" type="button" class="button-secondary mt-2">曜日別勤務種既定を追加</button>
+          </div>
+        </section>
+
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">勤務種既定</h4>
+          <p class="text-xs text-slate-600">追加した勤務種だけ出勤勤務として配置可能にします。休・有休・明け・欠勤は対象外です。</p>
+          <label class="mt-2 block">勤務
+            <select id="employee-allowed-shift-add-select" class="field-input"></select>
+          </label>
+          <button id="employee-add-allowed-shift" type="button" class="button-secondary mt-2">勤務種既定を追加</button>
+          <div id="employee-allowed-shift-list" class="mt-2 space-y-2"></div>
+        </section>
+
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">退職管理</h4>
+          <p class="text-xs text-slate-600">退職日を設定すると、退職日より後の対象期間では基本非表示になります。</p>
+          <div id="employee-retirement-management" class="mt-2 space-y-2"></div>
+        </section>
+
+        <p id="employee-detail-settings-error" class="field-error hidden" aria-live="assertive"></p>
+      </div>
+    </aside>
+  </div>
+  <p id="employee-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+</section>

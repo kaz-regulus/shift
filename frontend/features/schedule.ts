@@ -1,0 +1,2213 @@
+import { ApiRequestError, api } from "../core/api";
+import { byId, datesBetween, escapeHtml, setInlineError, showMessage } from "../core/dom";
+import { confirmDiscardDrafts } from "../core/navigation";
+import { shiftDisplay, shiftTitle } from "../core/shift-display";
+import { loadPersistedUi, persistUi, writeUrlState } from "../core/state";
+import type {
+  Assignment,
+  Employee,
+  GenerationJob,
+  Period,
+  PeriodDetail,
+  ShiftType,
+  Version
+} from "../core/types";
+import { ExcelGrid, type GridCell } from "../grid/excel-grid";
+import { resolveShiftPaste } from "../grid/paste-resolver";
+
+export function employeesForSavedVersion(
+  employees: Employee[],
+  assignments: Assignment[],
+  period?: Pick<PeriodDetail, "start_date" | "end_date">
+): Employee[] {
+  const assignedEmployeeIds = new Set(
+    assignments.map((assignment) => assignment.employee_id)
+  );
+  return employees
+    .filter(
+      (employee) =>
+        !period || employeeOverlapsPeriod(employee, period) || assignedEmployeeIds.has(employee.id)
+    )
+    .sort((a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name));
+}
+
+export function savedVersionEmployeeLabel(employee: Employee): string {
+  return employee.name;
+}
+
+export function employeeOverlapsPeriod(
+  employee: Employee,
+  period: Pick<PeriodDetail, "start_date" | "end_date">
+): boolean {
+  if (employee.hired_on && employee.hired_on > period.end_date) return false;
+  if (employee.retired_on && employee.retired_on < period.start_date) return false;
+  return true;
+}
+
+export function employeeAvailableOnDate(employee: Employee, targetDate: string): boolean {
+  if (employee.hired_on && targetDate < employee.hired_on) return false;
+  if (employee.retired_on && targetDate > employee.retired_on) return false;
+  return true;
+}
+
+export type ShiftSummaryColumn = {
+  id: string;
+  symbol: string;
+  name: string;
+  code: string;
+};
+
+export type ShiftSummaryRow = {
+  employee: Employee;
+  counts: Record<string, number>;
+};
+
+export type DailyShiftCountColumn = {
+  target_date: string;
+  label: string;
+  className: string;
+};
+
+export type DailyShiftCountRow = {
+  symbol: string;
+  title: string;
+  counts: Record<string, number>;
+};
+
+type AbsenceRelaxationCandidate = {
+  rule_id: string;
+  target_date: string;
+  group_name: string;
+  current_min_count: number;
+  min_count: number;
+  message?: string;
+  member_shifts?: string[];
+};
+
+type StaffingGroupRelaxationSelection = {
+  rule_id: string;
+  target_date: string;
+  min_count: number;
+};
+
+type StaffingGroupShortfall = {
+  rule_id: string;
+  group_name: string;
+  target_date: string;
+  required_count: number;
+  actual_count: number;
+  shortage_count: number;
+  member_shifts?: string[];
+};
+
+const shiftSummaryColumns: ShiftSummaryColumn[] = [
+  { id: "early", symbol: "早", name: "早", code: "EARLY" },
+  { id: "triangle", symbol: "△", name: "△", code: "DAY" },
+  { id: "late", symbol: "遅", name: "遅", code: "LATE" },
+  { id: "night", symbol: "夜", name: "夜", code: "NIGHT" },
+  { id: "postNight", symbol: "明", name: "明", code: "POST_NIGHT" },
+  { id: "rest", symbol: "休", name: "休", code: "REST" },
+  { id: "paidLeave", symbol: "有休", name: "有休", code: "PAID_LEAVE" },
+  { id: "other", symbol: "他", name: "他", code: "OTHER" }
+];
+
+const EXTRA_EARLY_SHIFT_CODE = "SHIFT_EXTRA_EARLY";
+const EXTRA_EARLY_SHIFT_SYMBOL = "バ早";
+
+function isExtraEarlyShift(shift: ShiftType | undefined): boolean {
+  return Boolean(
+    shift &&
+      (shift.code === EXTRA_EARLY_SHIFT_CODE || shift.symbol === EXTRA_EARLY_SHIFT_SYMBOL)
+  );
+}
+
+function assignmentDisplaySymbol(
+  assignment: Assignment,
+  shift: ShiftType | undefined
+): string {
+  if (assignment.is_extra_early || isExtraEarlyShift(shift)) return EXTRA_EARLY_SHIFT_SYMBOL;
+  return shift?.symbol || assignment.symbol || "不明";
+}
+
+function emptyShiftSummaryCounts(): Record<string, number> {
+  return Object.fromEntries(shiftSummaryColumns.map((column) => [column.id, 0]));
+}
+
+function isPartOnlyDayShift(shift: ShiftType | undefined): boolean {
+  if (!shift) return false;
+  return shift.symbol === "③" || shift.symbol === "④" || shift.name === "③" || shift.name === "④";
+}
+
+function shiftTextIncludes(shift: ShiftType, keyword: string): boolean {
+  return shift.symbol.includes(keyword) || shift.name.includes(keyword);
+}
+
+function addShiftSummaryCount(
+  counts: Record<string, number>,
+  shift: ShiftType | undefined,
+  assignment?: Assignment
+): void {
+  if (!shift) {
+    counts.other += 1;
+    return;
+  }
+  if (shiftTextIncludes(shift, "早/休") || shiftTextIncludes(shift, "休/早")) {
+    counts.early += 1;
+    counts.rest += shift.holiday_units > 0 ? shift.holiday_units / 2 : 0.5;
+    return;
+  }
+  if (shiftTextIncludes(shift, "早/有")) {
+    counts.early += 1;
+    counts.paidLeave += shift.paid_leave_units > 0 ? shift.paid_leave_units / 2 : 0.5;
+    return;
+  }
+  if (shift.category === "EARLY") counts.early += 1;
+  else if (shift.category === "DAY" && !isPartOnlyDayShift(shift)) counts.triangle += 1;
+  else if (shift.category === "LATE") counts.late += 1;
+  else if (shift.category === "NIGHT") counts.night += 1;
+  else if (shift.category === "POST_NIGHT") counts.postNight += 1;
+  else if (shift.category === "REST") counts.rest += 1;
+  else if (shift.category === "PAID_LEAVE") counts.paidLeave += 1;
+  else counts.other += 1;
+  const holidayUnits =
+    shift.holiday_units + (assignment?.is_extra_early && !isExtraEarlyShift(shift) ? 2 : 0);
+  if (shift.category !== "REST" && holidayUnits > 0) {
+    counts.rest += holidayUnits / 2;
+  }
+  if (shift.category !== "PAID_LEAVE" && shift.paid_leave_units > 0) {
+    counts.paidLeave += shift.paid_leave_units / 2;
+  }
+}
+
+function formatSummaryValue(value: number): string {
+  if (!value) return "";
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+export function buildShiftSummary(
+  employees: Employee[],
+  shifts: ShiftType[],
+  assignments: Assignment[],
+  period?: Pick<PeriodDetail, "start_date" | "end_date">
+): { columns: ShiftSummaryColumn[]; rows: ShiftSummaryRow[] } {
+  const shiftById = new Map(shifts.map((shift) => [shift.id, shift]));
+  const rows = employeesForSavedVersion(employees, assignments, period);
+  const rowIds = new Set(rows.map((employee) => employee.id));
+  const countsByEmployee = new Map<string, Record<string, number>>();
+  for (const assignment of assignments) {
+    if (!rowIds.has(assignment.employee_id)) continue;
+    const counts = countsByEmployee.get(assignment.employee_id) || emptyShiftSummaryCounts();
+    addShiftSummaryCount(counts, shiftById.get(assignment.shift_type_id), assignment);
+    countsByEmployee.set(assignment.employee_id, counts);
+  }
+  return {
+    columns: shiftSummaryColumns,
+    rows: rows.map((employee) => {
+      return { employee, counts: countsByEmployee.get(employee.id) || emptyShiftSummaryCounts() };
+    })
+  };
+}
+
+function assignmentShiftSymbol(
+  assignment: Assignment,
+  shiftById: Map<string, ShiftType>
+): string {
+  return assignmentDisplaySymbol(assignment, shiftById.get(assignment.shift_type_id));
+}
+
+function assignmentShiftTitle(
+  assignment: Assignment,
+  shiftById: Map<string, ShiftType>
+): string {
+  const shift = shiftById.get(assignment.shift_type_id);
+  if (assignment.is_extra_early && shift) return `${shift.code} ${shift.name} / バイト早出`;
+  return shift ? `${shift.code} ${shift.name}` : assignment.symbol || "不明な勤務";
+}
+
+export function buildDailyShiftCounts(
+  startDate: string,
+  endDate: string,
+  shifts: ShiftType[],
+  assignments: Assignment[],
+  externalNightLeaders: PeriodDetail["external_night_leaders"] = []
+): { columns: DailyShiftCountColumn[]; rows: DailyShiftCountRow[] } {
+  const shiftById = new Map(shifts.map((shift) => [shift.id, shift]));
+  const columns = datesBetween(startDate, endDate).map((date) => ({
+    target_date: date,
+    label: dateLabel(date),
+    className: dateClass(date)
+  }));
+  const excludedSymbols = new Set(["ア", "明"]);
+  const usedSymbols = new Set<string>();
+  const countsBySymbol = new Map<string, Record<string, number>>();
+  const increment = (symbol: string, targetDate: string): void => {
+    if (excludedSymbols.has(symbol)) return;
+    const counts =
+      countsBySymbol.get(symbol) ||
+      Object.fromEntries(columns.map((column) => [column.target_date, 0]));
+    counts[targetDate] = (counts[targetDate] || 0) + 1;
+    countsBySymbol.set(symbol, counts);
+    usedSymbols.add(symbol);
+  };
+  assignments.forEach((assignment) => {
+    const shift = shiftById.get(assignment.shift_type_id);
+    if (shift?.category === "POST_NIGHT") return;
+    increment(assignmentShiftSymbol(assignment, shiftById), assignment.target_date);
+  });
+  externalNightLeaders.forEach((leader) => {
+    if ((leader.name || "").trim()) increment("ヤ", leader.target_date);
+  });
+  const rows: DailyShiftCountRow[] = [];
+  const seenSymbols = new Set<string>();
+  const sortedShifts = [...shifts].sort((left, right) => {
+    const leftOrder = dailyShiftSymbolOrder(left.symbol, shifts);
+    const rightOrder = dailyShiftSymbolOrder(right.symbol, shifts);
+    return leftOrder - rightOrder || left.symbol.localeCompare(right.symbol);
+  });
+  sortedShifts.forEach((shift) => {
+    if (
+      !usedSymbols.has(shift.symbol) ||
+      seenSymbols.has(shift.symbol) ||
+      excludedSymbols.has(shift.symbol) ||
+      shift.category === "POST_NIGHT"
+    ) {
+      return;
+    }
+    seenSymbols.add(shift.symbol);
+    rows.push({
+      symbol: shift.symbol,
+      title: `${shift.code} ${shift.name}`,
+      counts:
+        countsBySymbol.get(shift.symbol) ||
+        Object.fromEntries(columns.map((column) => [column.target_date, 0]))
+    });
+  });
+  assignments.forEach((assignment) => {
+    const symbol = assignmentShiftSymbol(assignment, shiftById);
+    if (seenSymbols.has(symbol) || excludedSymbols.has(symbol)) return;
+    const shift = shiftById.get(assignment.shift_type_id);
+    if (shift?.category === "POST_NIGHT") return;
+    seenSymbols.add(symbol);
+    rows.push({
+      symbol,
+      title: assignmentShiftTitle(assignment, shiftById),
+      counts:
+        countsBySymbol.get(symbol) ||
+        Object.fromEntries(columns.map((column) => [column.target_date, 0]))
+    });
+  });
+  [...usedSymbols]
+    .filter((symbol) => !seenSymbols.has(symbol))
+    .sort((left, right) => dailyShiftSymbolOrder(left, shifts) - dailyShiftSymbolOrder(right, shifts))
+    .forEach((symbol) => {
+      seenSymbols.add(symbol);
+      rows.push({
+        symbol,
+        title: symbol === "ヤ" ? "外部夜勤リーダー" : symbol,
+        counts:
+          countsBySymbol.get(symbol) ||
+          Object.fromEntries(columns.map((column) => [column.target_date, 0]))
+      });
+    });
+  return { columns, rows };
+}
+
+function dailyShiftSymbolOrder(symbol: string, shifts: ShiftType[]): number {
+  const sorted = [...shifts].sort(
+    (left, right) => left.display_order - right.display_order || left.symbol.localeCompare(right.symbol)
+  );
+  const firstOrder = new Map<string, number>();
+  sorted.forEach((shift, index) => {
+    if (!firstOrder.has(shift.symbol)) firstOrder.set(shift.symbol, shift.display_order + index / 1000);
+  });
+  if (symbol !== "⑱") return firstOrder.get(symbol) ?? Number.MAX_SAFE_INTEGER;
+  const left = firstOrder.get("4△");
+  const right = firstOrder.get("4遅");
+  if (left !== undefined && right !== undefined) return (left + right) / 2;
+  if (left !== undefined) return left + 0.001;
+  if (right !== undefined) return right - 0.001;
+  return firstOrder.get(symbol) ?? Number.MAX_SAFE_INTEGER;
+}
+
+type ScheduleFeatureOptions = {
+  employees: () => Employee[];
+  shifts: () => ShiftType[];
+  periods: () => Period[];
+  onPeriodChanged: (period: PeriodDetail | null) => void;
+  onVersionChanged: (version: Version | null) => void;
+  onPeriodCreated: (period: Period) => Promise<void>;
+  onPeriodDeleted: (periodId: string) => Promise<void>;
+};
+
+type GridStatus = {
+  selected: number;
+  dirty: number;
+  errors: number;
+  errorMessages: string[];
+  canUndo: boolean;
+  canRedo: boolean;
+};
+
+const GENERATION_JOB_STORAGE_KEY = "shiftplanner:generation-job";
+
+function dateClass(value: string): string {
+  const weekday = new Date(`${value}T00:00:00`).getDay();
+  return weekday === 0 ? "is-sunday" : weekday === 6 ? "is-saturday" : "";
+}
+
+const weekdayLabels = ["日", "月", "火", "水", "木", "金", "土"];
+
+function dateLabel(value: string): string {
+  const weekday = weekdayLabels[new Date(`${value}T00:00:00`).getDay()];
+  return `${value.slice(5).replace("-", "/")}\n${weekday}`;
+}
+
+type ExternalNightLeaderPeriod = Pick<
+  PeriodDetail,
+  "start_date" | "end_date" | "external_night_leaders"
+>;
+
+export function buildExternalNightLeaderTopRow(
+  period: ExternalNightLeaderPeriod,
+  editable = true
+): string {
+  const leaders = new Map(
+    (period.external_night_leaders || []).map((item) => [
+      item.target_date,
+      item.name || ""
+    ])
+  );
+  const cells = datesBetween(period.start_date, period.end_date)
+    .map((date) => {
+      const value = leaders.get(date) || "";
+      if (!editable) {
+        return `<td class="external-night-leader-cell">
+          <span class="external-night-leader-value">${escapeHtml(value)}</span>
+        </td>`;
+      }
+      return `<td class="external-night-leader-cell">
+        <input class="external-night-leader-input" data-external-leader-date="${escapeHtml(
+          date
+        )}" value="${escapeHtml(value)}" aria-label="${escapeHtml(
+          `${date} 外部夜勤リーダー名`
+        )}" placeholder="名前">
+      </td>`;
+    })
+    .join("");
+  return `<tr class="external-night-leader-row">
+    <th><span>外部夜勤リーダー</span><small>名前</small></th>${cells}
+  </tr>`;
+}
+
+type PeriodRequest = PeriodDetail["requests"][number];
+type PeriodPartWeeklyDefault = PeriodDetail["part_weekly_defaults"][number];
+type PeriodPartNthWeekdayDefault = PeriodDetail["part_nth_weekday_defaults"][number];
+
+function pythonWeekday(value: string): number {
+  return (new Date(`${value}T00:00:00`).getDay() + 6) % 7;
+}
+
+function partDefaultKey(employeeId: string, weekday: number): string {
+  return `${employeeId}:${weekday}`;
+}
+
+function nthWeekdayInMonth(value: string): number {
+  return Math.floor((new Date(`${value}T00:00:00`).getDate() - 1) / 7) + 1;
+}
+
+function partNthDefaultKey(employeeId: string, nth: number, weekday: number): string {
+  return `${employeeId}:${nth}:${weekday}`;
+}
+
+function buildPartDefaultMap(
+  defaults: PeriodDetail["part_weekly_defaults"] = []
+): Map<string, PeriodPartWeeklyDefault> {
+  return new Map(
+    defaults.map((item) => [partDefaultKey(item.employee_id, item.weekday), item])
+  );
+}
+
+function buildPartNthDefaultMap(
+  defaults: PeriodDetail["part_nth_weekday_defaults"] = []
+): Map<string, PeriodPartNthWeekdayDefault> {
+  return new Map(
+    defaults.map((item) => [
+      partNthDefaultKey(item.employee_id, item.nth, item.weekday),
+      item
+    ])
+  );
+}
+
+function requestValueFromPartDefault(
+  defaultItem: PeriodPartWeeklyDefault | PeriodPartNthWeekdayDefault | undefined
+): string | null {
+  if (!defaultItem) return null;
+  if (!defaultItem.request_type) return "";
+  if (defaultItem.request_type === "SHIFT") {
+    return defaultItem.shift_type_id ? `shift:${defaultItem.shift_type_id}` : "";
+  }
+  return `request:${defaultItem.request_type}`;
+}
+
+function requestDefaultValueForDate(
+  employeeId: string,
+  targetDate: string,
+  weeklyDefaults: Map<string, PeriodPartWeeklyDefault>,
+  nthDefaults: Map<string, PeriodPartNthWeekdayDefault>
+): string | null {
+  const weekday = pythonWeekday(targetDate);
+  const nthDefault = nthDefaults.get(
+    partNthDefaultKey(employeeId, nthWeekdayInMonth(targetDate), weekday)
+  );
+  if (nthDefault) return requestValueFromPartDefault(nthDefault);
+  return requestValueFromPartDefault(weeklyDefaults.get(partDefaultKey(employeeId, weekday)));
+}
+
+function requestValueFromRequest(request: PeriodRequest | undefined): string {
+  if (!request) return "";
+  if (request.request_type === "SHIFT") {
+    return request.shift_type_id ? `shift:${request.shift_type_id}` : "";
+  }
+  return `request:${request.request_type}`;
+}
+
+export function isRequestValueHighlighted(
+  employee: Employee,
+  targetDate: string,
+  value: string,
+  defaults: Map<string, PeriodPartWeeklyDefault>,
+  nthDefaults: Map<string, PeriodPartNthWeekdayDefault> = new Map()
+): boolean {
+  const defaultValue = requestDefaultValueForDate(
+    employee.id,
+    targetDate,
+    defaults,
+    nthDefaults
+  );
+  if (defaultValue !== null) return value !== defaultValue;
+  return Boolean(value);
+}
+
+export function requestMatchesShift(request: PeriodRequest, shift: ShiftType): boolean {
+  if (request.request_type === "SHIFT") return request.shift_type_id === shift.id;
+  if (request.request_type === "OFF") return shift.category === "REST";
+  if (request.request_type === "PAID_LEAVE") {
+    return shift.category === "PAID_LEAVE" || shift.paid_leave_units > 0;
+  }
+  if (request.request_type === "GENERIC_NIGHT") return shift.category === "NIGHT";
+  return false;
+}
+
+function requestCell(
+  request: PeriodDetail["requests"][number] | undefined,
+  shifts: ShiftType[]
+): GridCell {
+  if (!request) return { value: "", display: "" };
+  if (request.request_type === "OFF") {
+    return { value: "request:OFF", display: "休", className: "shift-REST" };
+  }
+  if (request.request_type === "PAID_LEAVE" && !request.shift_type_id) {
+    return {
+      value: "request:PAID_LEAVE",
+      display: "有休",
+      className: "shift-PAID_LEAVE"
+    };
+  }
+  if (request.request_type === "GENERIC_NIGHT") {
+    return { value: "request:GENERIC_NIGHT", display: "夜", className: "shift-NIGHT" };
+  }
+  const shift = shifts.find((item) => item.id === request.shift_type_id);
+  return shift
+    ? {
+        value: `shift:${shift.id}`,
+        display: shiftDisplay(shift),
+        className: `shift-${shift.category}`,
+        title: shiftTitle(shift)
+      }
+    : { value: "", display: "" };
+}
+
+function shiftCell(shift: ShiftType, fixed = false): GridCell {
+  return {
+    value: shift.id,
+    display: shiftDisplay(shift),
+    className: `shift-${shift.category}`,
+    title: shiftTitle(shift),
+    fixed
+  };
+}
+
+export class ScheduleFeature {
+  private options: ScheduleFeatureOptions;
+  private period: PeriodDetail | null = null;
+  private version: Version | null = null;
+  private requestGrid: ExcelGrid | null = null;
+  private scheduleGrid: ExcelGrid | null = null;
+  private requestSelectionMode = false;
+  private selectedScheduleCell: { employeeId: string; targetDate: string } | null = null;
+  private generationPollTimer: number | null = null;
+  private generationJobId: string | null = null;
+  private absenceRelaxationCandidates: AbsenceRelaxationCandidate[] = [];
+
+  constructor(options: ScheduleFeatureOptions) {
+    this.options = options;
+  }
+
+  initialize(): void {
+    this.bindActions();
+    this.renderPeriodOptions();
+    this.renderShiftTools();
+    this.setPeriodActionAvailability(false);
+    this.setVersionActionAvailability(false);
+    this.setRequestSelectionMode(false);
+    const now = new Date();
+    byId<HTMLInputElement>("period-year").value = String(now.getFullYear());
+    byId<HTMLSelectElement>("period-month").value = String(now.getMonth() + 1);
+    this.restoreGenerationJob();
+  }
+
+  async restore(): Promise<void> {
+    const persisted = loadPersistedUi();
+    const periodId = new URLSearchParams(location.search).get("period") || persisted.periodId;
+    if (periodId && this.options.periods().some((period) => period.id === periodId)) {
+      byId<HTMLSelectElement>("period-select").value = periodId;
+      await this.loadPeriod(periodId, false);
+    }
+  }
+
+  async applyUrlState(periodId?: string, versionId?: string): Promise<void> {
+    if (!periodId) {
+      byId<HTMLSelectElement>("period-select").value = "";
+      await this.loadPeriod("", false);
+      return;
+    }
+    if (periodId !== this.period?.id) {
+      byId<HTMLSelectElement>("period-select").value = periodId;
+      await this.loadPeriod(periodId, false, versionId);
+      return;
+    }
+    if (versionId !== (this.version?.id || undefined)) {
+      byId<HTMLSelectElement>("version-select").value = versionId || "";
+      await this.loadVersion(versionId || "", false);
+    }
+  }
+
+  refreshBootstrap(): void {
+    this.renderPeriodOptions();
+    this.renderShiftTools();
+    if (this.period) {
+      void this.loadPeriod(this.period.id, false);
+    }
+  }
+
+  private employeesForGrid(): Employee[] {
+    return this.options
+      .employees()
+      .filter((employee) =>
+        this.period ? employeeOverlapsPeriod(employee, this.period) : true
+      )
+      .sort((a, b) => a.display_order - b.display_order);
+  }
+
+  private activeEmployeesForActions(): Employee[] {
+    return this.options
+      .employees()
+      .filter(
+        (employee) =>
+          employee.active &&
+          (this.period ? employeeOverlapsPeriod(employee, this.period) : true)
+      )
+      .sort((a, b) => a.display_order - b.display_order);
+  }
+
+  private gridRows(employees = this.employeesForGrid()) {
+    return employees.map((employee) => ({
+      id: employee.id,
+      label: employee.name
+    }));
+  }
+
+  private gridColumns(period: PeriodDetail) {
+    return datesBetween(period.start_date, period.end_date).map((date) => ({
+      id: date,
+      label: dateLabel(date),
+      className: dateClass(date)
+    }));
+  }
+
+  private externalNightLeaderTopRow(period: PeriodDetail, editable = true): string {
+    return buildExternalNightLeaderTopRow(period, editable);
+  }
+
+  private renderPeriodOptions(): void {
+    const select = byId<HTMLSelectElement>("period-select");
+    const selected = select.value;
+    select.innerHTML = `<option value="">選択してください</option>${this.options
+      .periods()
+      .map(
+        (period) =>
+          `<option value="${escapeHtml(period.id)}">${escapeHtml(
+            `${period.start_date} - ${period.end_date}`
+          )}</option>`
+      )
+      .join("")}`;
+    if (this.options.periods().some((period) => period.id === selected)) {
+      select.value = selected;
+    }
+  }
+
+  private renderShiftTools(): void {
+    const request = byId<HTMLSelectElement>("request-fill-shift");
+    request.innerHTML = `<option value="">希望なし</option>
+      <option value="request:OFF">休</option>
+      <option value="request:PAID_LEAVE">有休</option>
+      <option value="request:GENERIC_NIGHT">夜</option>
+      ${this.options
+        .shifts()
+        .filter((shift) => shift.active)
+        .sort((a, b) => a.display_order - b.display_order)
+        .map(
+          (shift) =>
+            `<option value="shift:${escapeHtml(shift.id)}" title="${escapeHtml(
+              shiftTitle(shift)
+            )}">${escapeHtml(shiftDisplay(shift))}</option>`
+        )
+        .join("")}`;
+    byId<HTMLSelectElement>("schedule-fill-shift").innerHTML = this.options
+      .shifts()
+      .filter((shift) => shift.active)
+      .sort((a, b) => a.display_order - b.display_order)
+      .map(
+        (shift) =>
+          `<option value="${escapeHtml(shift.id)}" title="${escapeHtml(
+            shiftTitle(shift)
+          )}">${escapeHtml(shiftDisplay(shift))}</option>`
+      )
+      .join("");
+  }
+
+  private async loadPeriod(
+    periodId: string,
+    updateHistory = true,
+    preferredVersionId?: string | null
+  ): Promise<void> {
+    this.requestGrid?.destroy();
+    this.requestGrid = null;
+    this.scheduleGrid?.destroy();
+    this.scheduleGrid = null;
+    this.selectedScheduleCell = null;
+    this.version = null;
+    this.options.onVersionChanged(null);
+    this.setVersionActionAvailability(false);
+    this.renderScheduleSummaryEmpty();
+    this.renderDailyShiftCountsEmpty();
+    if (!periodId) {
+      this.period = null;
+      this.options.onPeriodChanged(null);
+      this.setPeriodActionAvailability(false);
+      byId<HTMLSelectElement>("version-select").innerHTML =
+        '<option value="">未生成</option>';
+      byId("request-grid").innerHTML = "";
+      byId("schedule-grid").innerHTML =
+        '<div class="empty-state">生成済みの版がありません。</div>';
+      const requestTemplate = byId<HTMLAnchorElement>("request-template-link");
+      requestTemplate.href = "#";
+      requestTemplate.classList.add("pointer-events-none", "opacity-50");
+      byId("period-empty").hidden = false;
+      byId("period-workspace").hidden = true;
+      return;
+    }
+    this.period = await api<PeriodDetail>(`/api/periods/${periodId}`);
+    this.options.onPeriodChanged(this.period);
+    this.setPeriodActionAvailability(true);
+    byId("period-empty").hidden = true;
+    byId("period-workspace").hidden = false;
+    persistUi({ periodId });
+    if (updateHistory) writeUrlState({ periodId, versionId: undefined });
+    byId<HTMLAnchorElement>("request-template-link").href =
+      `/api/periods/${periodId}/excel/request-template`;
+    byId("request-template-link").classList.remove("pointer-events-none", "opacity-50");
+    this.renderRequestGrid();
+    await this.renderVersions(preferredVersionId);
+    this.renderVersionActionOptions();
+  }
+
+  private renderRequestGrid(): void {
+    if (!this.period) return;
+    this.requestGrid?.destroy();
+    const employees = this.employeesForGrid();
+    const employeesById = new Map(employees.map((employee) => [employee.id, employee]));
+    const partDefaults = buildPartDefaultMap(this.period.part_weekly_defaults);
+    const partNthDefaults = buildPartNthDefaultMap(
+      this.period.part_nth_weekday_defaults || []
+    );
+    const requestMap = new Map(
+      this.period.requests.map((item) => [`${item.employee_id}:${item.target_date}`, item])
+    );
+    const values: Record<string, GridCell> = {};
+    for (const employee of employees) {
+      for (const date of datesBetween(this.period.start_date, this.period.end_date)) {
+        values[`${employee.id}:${date}`] = employeeAvailableOnDate(employee, date)
+          ? requestCell(
+              requestMap.get(`${employee.id}:${date}`),
+              this.options.shifts()
+            )
+          : { value: "", display: "" };
+      }
+    }
+    this.requestGrid = new ExcelGrid({
+      key: `requests:${this.period.id}`,
+      container: byId("request-grid"),
+      rows: this.gridRows(employees),
+      columns: this.gridColumns(this.period),
+      values,
+      topRowsHtml: this.externalNightLeaderTopRow(this.period),
+      startEditOnCellClick: !this.requestSelectionMode,
+      rangeSelectionMode: this.requestSelectionMode,
+      highlightCell: (cell, employeeId, targetDate) => {
+        const employee = employeesById.get(employeeId);
+        return employee
+          ? isRequestValueHighlighted(
+              employee,
+              targetDate,
+              cell.value,
+              partDefaults,
+              partNthDefaults
+            )
+          : Boolean(cell.value);
+      },
+      resolvePaste: (text, row, column) =>
+        resolveShiftPaste(text, row, column, {
+          mode: "request",
+          employees,
+          shifts: this.options.shifts()
+        }),
+      isCellEditable: (employeeId, targetDate) => {
+        const employee = employeesById.get(employeeId);
+        return Boolean(employee && employeeAvailableOnDate(employee, targetDate));
+      },
+      onStatus: (status) => this.renderGridStatus("request", status)
+    });
+  }
+
+  private renderGridStatus(prefix: "request" | "schedule", status: GridStatus): void {
+    byId(`${prefix}-status`).textContent = `選択 ${status.selected} / 未保存 ${status.dirty} / エラー ${status.errors}`;
+    setInlineError(
+      prefix === "request" ? "request-error" : "schedule-edit-error",
+      status.errorMessages.join("\n")
+    );
+    byId<HTMLButtonElement>(`${prefix}-undo`).disabled = !status.canUndo;
+    byId<HTMLButtonElement>(`${prefix}-redo`).disabled = !status.canRedo;
+  }
+
+  private setRequestSelectionMode(enabled: boolean): void {
+    this.requestSelectionMode = enabled;
+    this.requestGrid?.setRangeSelectionMode(enabled);
+    this.requestGrid?.setStartEditOnCellClick(!enabled);
+    const button = byId<HTMLButtonElement>("request-range-mode");
+    button.setAttribute("aria-pressed", String(enabled));
+    button.classList.toggle("is-active", enabled);
+    button.textContent = enabled ? "複数選択中" : "複数選択";
+  }
+
+  private async renderVersions(preferredId?: string | null): Promise<void> {
+    if (!this.period) return;
+    this.renderScheduleSummaryEmpty();
+    this.renderDailyShiftCountsEmpty();
+    const select = byId<HTMLSelectElement>("version-select");
+    const persisted = loadPersistedUi().versionId;
+    const versions = [...this.period.versions].sort(
+      (a, b) => b.version_number - a.version_number
+    );
+    select.innerHTML = `<option value="">未生成</option>${versions
+      .map(
+        (version) =>
+          `<option value="${escapeHtml(version.id)}">第${version.version_number}版 / ${escapeHtml(
+            version.status
+          )} / ${escapeHtml(version.solver_status)}</option>`
+      )
+      .join("")}`;
+    const selected =
+      preferredId === null
+        ? ""
+        : preferredId ||
+          (persisted && versions.some((version) => version.id === persisted) ? persisted : "") ||
+          versions[0]?.id;
+    if (selected) {
+      select.value = selected;
+      await this.loadVersion(selected, false);
+      writeUrlState({ periodId: this.period.id, versionId: selected }, "replace");
+    } else {
+      select.value = "";
+      this.version = null;
+      this.options.onVersionChanged(null);
+      this.setVersionActionAvailability(false);
+      this.renderScheduleSummaryEmpty();
+      this.renderDailyShiftCountsEmpty();
+      writeUrlState({ periodId: this.period.id, versionId: undefined }, "replace");
+      byId("schedule-grid").innerHTML =
+        '<div class="empty-state">勤務希望を反映するには再生成してください。</div>';
+    }
+  }
+
+  private async loadVersion(versionId: string, updateHistory = true): Promise<void> {
+    this.scheduleGrid?.destroy();
+    this.scheduleGrid = null;
+    if (!versionId) {
+      this.version = null;
+      this.options.onVersionChanged(null);
+      this.setVersionActionAvailability(false);
+      this.renderScheduleSummaryEmpty();
+      this.renderDailyShiftCountsEmpty();
+      byId("schedule-grid").innerHTML =
+        '<div class="empty-state">生成済みの版がありません。</div>';
+      return;
+    }
+    this.version = await api<Version>(`/api/versions/${versionId}`);
+    this.options.onVersionChanged(this.version);
+    this.setVersionActionAvailability(true);
+    persistUi({ versionId });
+    if (updateHistory) writeUrlState({ versionId });
+    const link = byId<HTMLAnchorElement>("export-version");
+    link.href = `/api/versions/${versionId}/excel`;
+    link.classList.remove("pointer-events-none", "opacity-50");
+    this.renderScheduleGrid();
+    this.renderWarnings();
+  }
+
+  private renderScheduleGrid(): void {
+    if (!this.period || !this.version?.assignments) {
+      this.renderScheduleSummaryEmpty();
+      this.renderDailyShiftCountsEmpty();
+      return;
+    }
+    this.scheduleGrid?.destroy();
+    this.selectedScheduleCell = null;
+    const assignments = new Map(
+      this.version.assignments.map((item) => [`${item.employee_id}:${item.target_date}`, item])
+    );
+    const changedAssignmentKeys = new Set(
+      this.version.assignments
+        .filter((item) => item.is_changed_from_parent || item.is_changed_from_absence_base)
+        .map((item) => `${item.employee_id}:${item.target_date}`)
+    );
+    const employees = employeesForSavedVersion(
+      this.options.employees(),
+      this.version.assignments,
+      this.period
+    );
+    const allEmployeesById = new Map(
+      this.options.employees().map((employee) => [employee.id, employee])
+    );
+    const shiftsById = new Map(this.options.shifts().map((shift) => [shift.id, shift]));
+    const requestsByKey = new Map(
+      this.period.requests.map((item) => [`${item.employee_id}:${item.target_date}`, item])
+    );
+    const partDefaults = buildPartDefaultMap(this.period.part_weekly_defaults);
+    const partNthDefaults = buildPartNthDefaultMap(
+      this.period.part_nth_weekday_defaults || []
+    );
+    const values: Record<string, GridCell> = {};
+    assignments.forEach((assignment, key) => {
+      const shift = shiftsById.get(assignment.shift_type_id);
+      if (shift) {
+        const titleSuffix = assignment.is_extra_early || isExtraEarlyShift(shift)
+          ? " / バイト早出"
+          : "";
+        values[key] = {
+          ...shiftCell(shift, assignment.is_manual_fixed),
+          display: assignmentDisplaySymbol(assignment, shift),
+          title: `${shiftTitle(shift)}${titleSuffix}`
+        };
+      }
+    });
+    this.scheduleGrid = new ExcelGrid({
+      key: `schedule:${this.version.id}`,
+      container: byId("schedule-grid"),
+      rows: this.gridRows(employees),
+      columns: this.gridColumns(this.period),
+      values,
+      topRowsHtml: this.externalNightLeaderTopRow(this.period, false),
+      showFixedMark: false,
+      cellStateClass: (_cell, employeeId, targetDate) =>
+        changedAssignmentKeys.has(`${employeeId}:${targetDate}`)
+          ? "is-changed-from-parent"
+          : "",
+      highlightCell: (cell, employeeId, targetDate) => {
+        const request = requestsByKey.get(`${employeeId}:${targetDate}`);
+        const employee = allEmployeesById.get(employeeId);
+        const shift = shiftsById.get(cell.value);
+        return Boolean(
+          request &&
+            employee &&
+            shift &&
+            isRequestValueHighlighted(
+              employee,
+              targetDate,
+              requestValueFromRequest(request),
+              partDefaults,
+              partNthDefaults
+            ) &&
+            requestMatchesShift(request, shift)
+        );
+      },
+      resolvePaste: async (text, row, column) => {
+        const result = await resolveShiftPaste(text, row, column, {
+          mode: "schedule",
+          employees,
+          shifts: this.options.shifts()
+        });
+        const errors = [...result.errors];
+        result.values.forEach((items, rowOffset) => {
+          const employee = employees[row + rowOffset];
+          if (!employee) return;
+          items.forEach((item, columnOffset) => {
+            const targetDate = this.gridColumns(this.period!)[column + columnOffset]?.id;
+            if (
+              item.value &&
+              targetDate &&
+              !assignments.has(`${employee.id}:${targetDate}`)
+            ) {
+              errors.push(
+                `${savedVersionEmployeeLabel(employee)} ${targetDate}: 割当がないセルは編集できません。`
+              );
+            }
+          });
+        });
+        if (errors.length) return { ...result, errors };
+        const fixed = byId<HTMLInputElement>("schedule-fixed").checked;
+        result.values = result.values.map((items) =>
+          items.map((item) => ({ ...item, fixed }))
+        );
+        return result;
+      },
+      onStatus: (status) => this.renderGridStatus("schedule", status),
+      onFocusChange: (cell) => {
+        if (!cell || !assignments.has(`${cell.rowId}:${cell.columnId}`)) {
+          this.selectedScheduleCell = null;
+          return;
+        }
+        this.selectedScheduleCell = {
+          employeeId: cell.rowId,
+          targetDate: cell.columnId
+        };
+      }
+    });
+    this.renderScheduleSummary();
+    this.renderDailyShiftCounts();
+  }
+
+  private renderScheduleSummaryEmpty(
+    message = "生成済み勤務表を選択すると集計を表示します。"
+  ): void {
+    byId("schedule-summary").innerHTML = `<div class="schedule-summary-empty">${escapeHtml(
+      message
+    )}</div>`;
+  }
+
+  private renderDailyShiftCountsEmpty(
+    message = "生成済み勤務表を選択すると日別勤務数を表示します。"
+  ): void {
+    byId("schedule-daily-count").innerHTML = `<div class="schedule-daily-count-empty">${escapeHtml(
+      message
+    )}</div>`;
+  }
+
+  private renderScheduleSummary(): void {
+    if (!this.period || !this.version?.assignments?.length) {
+      this.renderScheduleSummaryEmpty("割当がないため集計を表示できません。");
+      return;
+    }
+    const summary = buildShiftSummary(
+      this.options.employees(),
+      this.options.shifts(),
+      this.version.assignments,
+      this.period
+    );
+    if (!summary.columns.length || !summary.rows.length) {
+      this.renderScheduleSummaryEmpty("割当がないため集計を表示できません。");
+      return;
+    }
+    const header = summary.columns
+      .map(
+        (column) =>
+          `<th title="${escapeHtml(`${column.code} ${column.name}`)}">${escapeHtml(
+            column.symbol
+          )}</th>`
+      )
+      .join("");
+    const body = summary.rows
+      .map((row) => {
+        const cells = summary.columns
+          .map((column) => {
+            const value = row.counts[column.id] || 0;
+            return `<td>${formatSummaryValue(value)}</td>`;
+          })
+          .join("");
+        return `<tr>
+          <th><span>${escapeHtml(savedVersionEmployeeLabel(row.employee))}</span></th>
+          ${cells}
+        </tr>`;
+      })
+      .join("");
+    byId("schedule-summary").innerHTML = `<div class="schedule-summary-header">
+        <h4 id="schedule-summary-title">勤務別集計</h4>
+        <p>選択中の保存版を大分類で集計します。</p>
+      </div>
+      <table class="schedule-summary-table">
+        <thead><tr><th>職員</th>${header}</tr></thead>
+        <tbody>${body}</tbody>
+      </table>`;
+  }
+
+  private renderDailyShiftCounts(): void {
+    if (!this.period || !this.version?.assignments?.length) {
+      this.renderDailyShiftCountsEmpty("割当がないため日別勤務数を表示できません。");
+      return;
+    }
+    const dailyCounts = buildDailyShiftCounts(
+      this.period.start_date,
+      this.period.end_date,
+      this.options.shifts(),
+      this.version.assignments,
+      this.period.external_night_leaders || []
+    );
+    if (!dailyCounts.rows.length) {
+      this.renderDailyShiftCountsEmpty("割当がないため日別勤務数を表示できません。");
+      return;
+    }
+    const header = dailyCounts.columns
+      .map(
+        (column) =>
+          `<th class="${escapeHtml(column.className)}">${escapeHtml(column.label)}</th>`
+      )
+      .join("");
+    const body = dailyCounts.rows
+      .map((row) => {
+        const cells = dailyCounts.columns
+          .map((column) => `<td>${row.counts[column.target_date] || ""}</td>`)
+          .join("");
+        return `<tr>
+          <th title="${escapeHtml(row.title)}">${escapeHtml(row.symbol)}</th>
+          ${cells}
+        </tr>`;
+      })
+      .join("");
+    byId("schedule-daily-count").innerHTML = `<div class="schedule-daily-count-header">
+        <h4 id="schedule-daily-count-title">日別勤務数</h4>
+        <p>選択中の保存版を勤務記号別に集計します。</p>
+      </div>
+      <div class="schedule-daily-count-scroll">
+        <table class="schedule-daily-count-table">
+          <thead><tr><th>勤務</th>${header}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>`;
+  }
+
+  private renderWarnings(): void {
+    const warnings = this.version?.warnings || [];
+    const currentRuleErrors = this.version?.current_rule_errors || [];
+    const currentRuleHtml = currentRuleErrors.length
+      ? `<div class="mb-3 rounded-md border border-red-300 bg-red-50 px-3 py-2">
+          <strong>この保存版は現在ルールでは無効です。</strong>
+          <ul class="mt-2 list-disc pl-5">${currentRuleErrors
+            .map((message) => `<li>${escapeHtml(message)}</li>`)
+            .join("")}</ul>
+        </div>`
+      : "";
+    const warningHtml = warnings.length
+      ? `<ul class="space-y-2">${warnings
+          .map(
+            (warning) =>
+              `<li class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2"><strong>${escapeHtml(
+                warning.severity
+              )}</strong> ${escapeHtml(warning.message)}</li>`
+          )
+          .join("")}</ul>`
+      : "<p>警告はありません。</p>";
+    byId("warning-list").innerHTML = `${currentRuleHtml}${warningHtml}`;
+  }
+
+  private renderVersionActionOptions(): void {
+    if (!this.period) return;
+    const employeeOptions = this.activeEmployeesForActions()
+      .map(
+        (employee) =>
+          `<option value="${escapeHtml(employee.id)}">${escapeHtml(
+            employee.name
+          )}</option>`
+      )
+      .join("");
+    byId<HTMLSelectElement>("absence-employee").innerHTML = employeeOptions;
+    byId<HTMLSelectElement>("local-employee").innerHTML =
+      `<option value="">全職員</option>${employeeOptions}`;
+    ["absence-start", "absence-end", "local-start", "local-end"].forEach((id) => {
+      const input = byId<HTMLInputElement>(id);
+      input.min = this.period!.start_date;
+      input.max = this.period!.end_date;
+    });
+    byId<HTMLInputElement>("absence-start").value = "";
+    byId<HTMLInputElement>("absence-end").value = "";
+    byId<HTMLInputElement>("local-start").value = this.period.start_date;
+    byId<HTMLInputElement>("local-end").value = this.period.end_date;
+  }
+
+  private setPeriodActionAvailability(available: boolean): void {
+    byId<HTMLButtonElement>("delete-period").disabled = !available;
+    byId<HTMLButtonElement>("generate-schedule").disabled = !available;
+    byId<HTMLButtonElement>("diagnose-schedule").disabled = !available;
+  }
+
+  private setVersionActionAvailability(available: boolean): void {
+    byId<HTMLButtonElement>("finalize-version").disabled = !available;
+    const link = byId<HTMLAnchorElement>("export-version");
+    if (!available) {
+      link.href = "#";
+      link.classList.add("pointer-events-none", "opacity-50");
+    }
+  }
+
+  private requestFillCell(value: string): GridCell {
+    if (value === "request:OFF") {
+      return { value, display: "休", className: "shift-REST" };
+    }
+    if (value === "request:PAID_LEAVE") {
+      return { value, display: "有休", className: "shift-PAID_LEAVE" };
+    }
+    if (value === "request:GENERIC_NIGHT") {
+      return { value, display: "夜", className: "shift-NIGHT" };
+    }
+    const shift = this.options.shifts().find((item) => `shift:${item.id}` === value);
+    return shift
+      ? {
+          value,
+          display: shiftDisplay(shift),
+          className: `shift-${shift.category}`,
+          title: shiftTitle(shift)
+        }
+      : { value: "", display: "" };
+  }
+
+  private async saveRequests(): Promise<void> {
+    if (!this.period || !this.requestGrid) return;
+    const employeesById = new Map(this.employeesForGrid().map((employee) => [employee.id, employee]));
+    const payload = Object.entries(this.requestGrid.values)
+      .filter(([, cell]) => cell.value)
+      .filter(([key]) => {
+        const separator = key.lastIndexOf(":");
+        const employeeId = key.slice(0, separator);
+        const targetDate = key.slice(separator + 1);
+        const employee = employeesById.get(employeeId);
+        return Boolean(employee && employeeAvailableOnDate(employee, targetDate));
+      })
+      .map(([key, cell]) => {
+        const separator = key.lastIndexOf(":");
+        const employee_id = key.slice(0, separator);
+        const target_date = key.slice(separator + 1);
+        if (cell.value.startsWith("shift:")) {
+          return {
+            employee_id,
+            target_date,
+            request_type: "SHIFT",
+            shift_type_id: cell.value.slice(6),
+            note: null
+          };
+        }
+        return {
+          employee_id,
+          target_date,
+          request_type: cell.value.slice(8),
+          shift_type_id: null,
+          note: null
+        };
+      });
+    const externalLeaders = Array.from(
+      document.querySelectorAll<HTMLInputElement>("[data-external-leader-date]")
+    )
+      .map((input) => ({
+        target_date: input.dataset.externalLeaderDate || "",
+        name: input.value.trim(),
+        note: null
+      }))
+      .filter((item) => item.target_date && item.name);
+    await api(`/api/periods/${this.period.id}/external-night-leaders`, {
+      method: "PUT",
+      body: JSON.stringify(externalLeaders)
+    });
+    const requestResult = await api<{
+      updated: number;
+      holiday_adjustments?: unknown[];
+      holiday_adjustment_message?: string;
+      paid_leave_adjustments?: unknown[];
+      paid_leave_adjustment_message?: string;
+    }>(`/api/periods/${this.period.id}/requests`, {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    });
+    const adjustmentMessages = [
+      requestResult.holiday_adjustment_message,
+      requestResult.paid_leave_adjustment_message
+    ].filter(Boolean);
+    const adjustmentMessage = adjustmentMessages.length
+      ? `${adjustmentMessages.join(" ")} `
+      : "";
+    showMessage(
+      `勤務希望を保存しました。${adjustmentMessage}反映するには再生成してください。`
+    );
+    await this.loadPeriod(this.period.id, false, null);
+  }
+
+  private async saveScheduleEdits(): Promise<void> {
+    if (!this.version || !this.scheduleGrid) return;
+    const changes = this.scheduleGrid.changedCells();
+    if (!changes.length) return;
+    if (changes.some((change) => !change.after.value)) {
+      setInlineError(
+        "schedule-edit-error",
+        "勤務表は空欄にできません。休みにする場合は休みの勤務区分を設定してください。"
+      );
+      return;
+    }
+    const result = await api<{ version: Version }>(`/api/versions/${this.version.id}/edit`, {
+      method: "POST",
+      body: JSON.stringify({
+        reason: `勤務表一括編集 ${changes.length}セル`,
+        edits: changes.map((change) => ({
+          employee_id: change.rowId,
+          target_date: change.columnId,
+          shift_type_id: change.after.value,
+          fixed: change.after.fixed ?? true
+        }))
+      })
+    });
+    showMessage(`${changes.length}セルの変更を1つの新版として保存しました。`);
+    if (this.period) {
+      await this.loadPeriod(this.period.id, false, result.version.id);
+    }
+  }
+
+  private openAbsenceDialog(): void {
+    if (!this.version) return;
+    setInlineError("schedule-edit-error", "");
+    setInlineError("absence-error", "");
+    byId("absence-status").textContent = "";
+    this.renderAbsenceRelaxationCandidates([]);
+    const selected = this.selectedScheduleCell;
+    const hasAssignment = Boolean(
+      selected &&
+        this.version.assignments?.some(
+          (assignment) =>
+            assignment.employee_id === selected.employeeId &&
+            assignment.target_date === selected.targetDate
+        )
+    );
+    if (!selected || !hasAssignment) {
+      setInlineError(
+        "schedule-edit-error",
+        "生成後勤務表の欠勤対象セルを選択してください。"
+      );
+      return;
+    }
+    const employeeSelect = byId<HTMLSelectElement>("absence-employee");
+    if (![...employeeSelect.options].some((option) => option.value === selected.employeeId)) {
+      const employee = this.options.employees().find((item) => item.id === selected.employeeId);
+      employeeSelect.add(new Option(employee?.name || selected.employeeId, selected.employeeId));
+    }
+    employeeSelect.value = selected.employeeId;
+    byId<HTMLInputElement>("absence-start").value = selected.targetDate;
+    byId<HTMLInputElement>("absence-end").value = this.period?.end_date || selected.targetDate;
+    byId<HTMLDialogElement>("absence-dialog").showModal();
+    employeeSelect.focus();
+  }
+
+  private renderAbsenceRelaxationCandidates(candidates: AbsenceRelaxationCandidate[]): void {
+    this.absenceRelaxationCandidates = candidates;
+    const panel = byId("absence-relaxation-panel");
+    const list = byId("absence-relaxation-list");
+    const button = byId<HTMLButtonElement>("absence-relaxation-submit");
+    if (!candidates.length) {
+      panel.classList.add("hidden");
+      list.innerHTML = "";
+      button.disabled = true;
+      return;
+    }
+    panel.classList.remove("hidden");
+    button.disabled = false;
+    list.innerHTML = candidates
+      .map((candidate, index) => {
+        const shifts = candidate.member_shifts?.length
+          ? ` 対象勤務: ${candidate.member_shifts.join(" / ")}`
+          : "";
+        const label =
+          candidate.message ||
+          `${candidate.target_date}の勤務グループ「${candidate.group_name}」を${candidate.current_min_count}→${candidate.min_count}に下げる`;
+        return `<label class="flex gap-2 rounded border border-amber-200 bg-white px-3 py-2 text-sm">
+          <input type="checkbox" class="mt-1" data-absence-relaxation-index="${index}">
+          <span>${escapeHtml(label)}${escapeHtml(shifts)}</span>
+        </label>`;
+      })
+      .join("");
+  }
+
+  private selectedAbsenceRelaxations(): StaffingGroupRelaxationSelection[] {
+    return [
+      ...document.querySelectorAll<HTMLInputElement>(
+        "[data-absence-relaxation-index]:checked"
+      )
+    ]
+      .map((input) => Number(input.dataset.absenceRelaxationIndex))
+      .filter((index) => Number.isInteger(index) && this.absenceRelaxationCandidates[index])
+      .map((index) => {
+        const candidate = this.absenceRelaxationCandidates[index];
+        return {
+          rule_id: candidate.rule_id,
+          target_date: candidate.target_date,
+          min_count: candidate.min_count
+        };
+      });
+  }
+
+  private formatAbsenceError(error: unknown): string {
+    if (!(error instanceof ApiRequestError)) {
+      return error instanceof Error ? error.message : "\u6b20\u52e4\u3092\u767b\u9332\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f\u3002";
+    }
+    const blockingRequests = Array.isArray(error.payload.blocking_requests)
+      ? error.payload.blocking_requests
+      : [];
+    const attempts = Array.isArray(error.payload.attempts)
+      ? error.payload.attempts
+      : Array.isArray(error.payload.absence_attempts)
+        ? error.payload.absence_attempts
+        : [];
+    const holidayIssues = Array.isArray(error.payload.holiday_issues)
+      ? error.payload.holiday_issues
+      : [];
+    const appendHolidayIssue = (issue: unknown): void => {
+      const item = issue as Record<string, unknown>;
+      if (item.employment_type === "PART_TIME") return;
+      const message = typeof item.message === "string" ? item.message : "";
+      const employee = typeof item.employee_name === "string" ? item.employee_name : "";
+      const kind = typeof item.kind === "string" ? item.kind : "";
+      const fallback = [employee, kind].filter(Boolean).join(" ");
+      const line = message || fallback;
+      if (line) lines.push(`  - ${line}`);
+    };
+    const lines: string[] = [
+      "\u6b20\u52e4\u88dc\u5145\u3092\u5b9f\u884c\u3067\u304d\u307e\u305b\u3093\u3002\u8868\u793a\u3055\u308c\u305f\u8a66\u884c\u7d50\u679c\u3092\u78ba\u8a8d\u3057\u3066\u304f\u3060\u3055\u3044\u3002"
+    ];
+    if (blockingRequests.length) {
+      lines.push("\u5e0c\u671b\u4f11\u30fb\u6709\u4f11\u306e\u5019\u88dc:");
+      blockingRequests.forEach((request) => {
+        const item = request as Record<string, unknown>;
+        const date = typeof item.target_date === "string" ? item.target_date : "";
+        const employee = typeof item.employee_name === "string" ? item.employee_name : "";
+        const label = typeof item.label === "string" ? item.label : "";
+        lines.push(`  - ${date} ${employee} ${label}`.trimEnd());
+      });
+    }
+    if (holidayIssues.length && !attempts.length) {
+      lines.push("公休数の理由:");
+      holidayIssues.forEach(appendHolidayIssue);
+    }
+    if (!attempts.length) return lines.join("\n");
+    lines.push("\u8a66\u884c\u7d50\u679c:");
+    attempts.forEach((attempt, index) => {
+      const item = attempt as Record<string, unknown>;
+      const label = typeof item.label === "string" ? item.label : `${index + 1}\u56de\u76ee`;
+      const startDate = typeof item.start_date === "string" ? item.start_date : "";
+      const endDate = typeof item.end_date === "string" ? item.end_date : "";
+      const range = startDate && endDate ? `\uff08${startDate}\u301c${endDate}\uff09` : "";
+      const status = typeof item.status === "string" ? item.status : "";
+      const message = typeof item.message === "string" ? item.message : "";
+      const attemptHolidayIssues = Array.isArray(item.holiday_issues)
+        ? item.holiday_issues
+        : [];
+      lines.push(`\u30fb${label}${range}${status ? `: ${status}` : ""}`);
+      if (attemptHolidayIssues.length) {
+        attemptHolidayIssues.forEach(appendHolidayIssue);
+      } else {
+        message
+          .split("/")
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .forEach((part) => {
+            lines.push(`  - ${part}`);
+          });
+      }
+    });
+    return lines.join("\n");
+  }
+
+  private async submitAbsence(
+    staffingGroupRelaxations: StaffingGroupRelaxationSelection[] = []
+  ): Promise<void> {
+    if (!this.version) return;
+    const submit = byId<HTMLButtonElement>("absence-submit");
+    const relaxationSubmit = byId<HTMLButtonElement>("absence-relaxation-submit");
+    const cancel = byId<HTMLButtonElement>("absence-cancel");
+    const status = byId("absence-status");
+    const originalText = submit.textContent || "欠勤補充を実行";
+    const startedAt = Date.now();
+    const startDate = byId<HTMLInputElement>("absence-start").value;
+    const endDate = byId<HTMLInputElement>("absence-end").value;
+    if (endDate < startDate) {
+      setInlineError("absence-error", "欠勤終了日は欠勤開始日以降にしてください。");
+      return;
+    }
+    const renderElapsed = () => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      status.textContent = `欠勤補充中... ${elapsed}秒経過 / 最大300秒`;
+    };
+    submit.disabled = true;
+    relaxationSubmit.disabled = true;
+    cancel.disabled = true;
+    submit.setAttribute("aria-busy", "true");
+    submit.textContent = "欠勤補充中...";
+    setInlineError("absence-error", "");
+    if (!staffingGroupRelaxations.length) {
+      this.renderAbsenceRelaxationCandidates([]);
+    }
+    renderElapsed();
+    const timer = window.setInterval(renderElapsed, 1000);
+    try {
+      const result = await api<{
+        version: Version;
+        absence_candidate_stage?: string;
+        changed_employee_count?: number;
+        changed_cell_count?: number;
+        staffing_group_shortfalls?: StaffingGroupShortfall[];
+      }>(`/api/versions/${this.version.id}/absence`, {
+        method: "POST",
+        body: JSON.stringify({
+          employee_id: byId<HTMLSelectElement>("absence-employee").value,
+          start_date: startDate,
+          end_date: endDate,
+          ...(staffingGroupRelaxations.length
+            ? { staffing_group_relaxations: staffingGroupRelaxations }
+            : {})
+        })
+      });
+      byId<HTMLDialogElement>("absence-dialog").close();
+      this.renderAbsenceRelaxationCandidates([]);
+      status.textContent = "欠勤補充が完了しました。";
+      showMessage("欠勤補充を新版として保存しました。");
+      if (result.absence_candidate_stage || result.changed_cell_count !== undefined) {
+        showMessage(
+          `欠勤補充: ${result.absence_candidate_stage || "候補"} / ${
+            result.changed_employee_count ?? 0
+          }人・${result.changed_cell_count ?? 0}セル変更`
+        );
+      }
+      if (result.staffing_group_shortfalls?.length) {
+        const shown = result.staffing_group_shortfalls
+          .slice(0, 3)
+          .map(
+            (item) =>
+              `${item.target_date} ${item.group_name}: ${item.required_count}→${item.actual_count}`
+          )
+          .join(" / ");
+        const suffix =
+          result.staffing_group_shortfalls.length > 3
+            ? ` ほか${result.staffing_group_shortfalls.length - 3}件`
+            : "";
+        showMessage(`勤務グループ人数を一時緩和しました: ${shown}${suffix}`);
+      }
+      if (this.period) {
+        await this.loadPeriod(this.period.id, false, result.version.id);
+      }
+    } catch (error) {
+      setInlineError("absence-error", this.formatAbsenceError(error));
+      if (error instanceof ApiRequestError) {
+        const candidates = Array.isArray(error.payload.relaxation_candidates)
+          ? (error.payload.relaxation_candidates as AbsenceRelaxationCandidate[])
+          : [];
+        this.renderAbsenceRelaxationCandidates(candidates);
+      } else {
+        this.renderAbsenceRelaxationCandidates([]);
+      }
+      status.textContent = "欠勤補充に失敗しました。表示された試行結果を確認してください。";
+    } finally {
+      window.clearInterval(timer);
+      submit.disabled = false;
+      relaxationSubmit.disabled = !this.absenceRelaxationCandidates.length;
+      cancel.disabled = false;
+      submit.removeAttribute("aria-busy");
+      submit.textContent = originalText;
+    }
+  }
+
+  private setGenerateRunning(running: boolean): void {
+    const button = byId<HTMLButtonElement>("generate-schedule");
+    button.disabled = running;
+    button.textContent = running ? "生成中..." : "自動生成";
+  }
+
+  private renderGenerateStatus(job: GenerationJob): void {
+    const phase = job.current_phase ? `第${job.current_phase}段階` : "準備中";
+    const elapsed = Math.floor(job.elapsed_seconds || 0);
+    const max = Math.floor(job.max_seconds || 300);
+    byId("generate-status").textContent =
+      `${job.message || "生成中"} ${job.progress_percent}% / ${phase} / ${elapsed}秒経過 / 最大${max}秒`;
+  }
+
+  private generationPerformanceText(job: GenerationJob): string {
+    const performance = job.performance;
+    if (!performance) return "";
+    const modelBuild = performance.model_build_seconds || 0;
+    const solver = performance.solver_seconds || 0;
+    const saveValidate = performance.save_validate_seconds || 0;
+    const total = Math.round(modelBuild + solver + saveValidate);
+    const solverSeconds = Math.round(solver);
+    const workerCount = performance.worker_count || 1;
+    return ` / 生成${total}秒 / 探索${solverSeconds}秒 / ${workerCount}並列`;
+  }
+
+  private generationJobError(job: GenerationJob): string {
+    const issueMessages = (job.precheck_issues || [])
+      .map((issue) => issue.message)
+      .filter((message): message is string => Boolean(message));
+    const errors = job.errors || [];
+    return [job.message, ...issueMessages, ...errors].filter(Boolean).join("\n");
+  }
+
+  private persistGenerationJob(job: GenerationJob): void {
+    localStorage.setItem(
+      GENERATION_JOB_STORAGE_KEY,
+      JSON.stringify({ job_id: job.job_id, period_id: job.period_id })
+    );
+    this.generationJobId = job.job_id;
+  }
+
+  private clearGenerationJob(): void {
+    if (this.generationPollTimer !== null) {
+      window.clearTimeout(this.generationPollTimer);
+      this.generationPollTimer = null;
+    }
+    this.generationJobId = null;
+    localStorage.removeItem(GENERATION_JOB_STORAGE_KEY);
+  }
+
+  private restoreGenerationJob(): void {
+    const raw = localStorage.getItem(GENERATION_JOB_STORAGE_KEY);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as { job_id?: string };
+      if (parsed.job_id) {
+        this.setGenerateRunning(true);
+        void this.pollGenerationJob(parsed.job_id);
+      }
+    } catch {
+      localStorage.removeItem(GENERATION_JOB_STORAGE_KEY);
+    }
+  }
+
+  private scheduleGenerationPoll(jobId: string): void {
+    if (this.generationPollTimer !== null) {
+      window.clearTimeout(this.generationPollTimer);
+    }
+    this.generationPollTimer = window.setTimeout(() => {
+      void this.pollGenerationJob(jobId);
+    }, 1000);
+  }
+
+  private async pollGenerationJob(jobId: string): Promise<void> {
+    this.generationJobId = jobId;
+    try {
+      const job = await api<GenerationJob>(`/api/generation-jobs/${jobId}`);
+      this.renderGenerateStatus(job);
+      if (job.status === "queued" || job.status === "running") {
+        this.setGenerateRunning(true);
+        this.scheduleGenerationPoll(jobId);
+        return;
+      }
+      this.clearGenerationJob();
+      this.setGenerateRunning(false);
+      if (job.status === "succeeded" && job.version) {
+        showMessage("シフトを生成しました。");
+        setInlineError("schedule-action-error", "");
+        await this.loadPeriod(job.period_id, false, job.version.id);
+        byId<HTMLSelectElement>("version-select").value = job.version.id;
+        byId("generate-status").textContent =
+          `生成完了 100%${this.generationPerformanceText(job)}`;
+        return;
+      }
+      setInlineError(
+        "schedule-action-error",
+        this.generationJobError(job) || "生成できませんでした。"
+      );
+    } catch (error) {
+      this.clearGenerationJob();
+      this.setGenerateRunning(false);
+      const message =
+        error instanceof Error
+          ? error.message
+          : "生成状態を再取得できません。再実行してください。";
+      byId("generate-status").textContent = message;
+      setInlineError("schedule-action-error", message);
+    }
+  }
+
+  private async generate(): Promise<void> {
+    setInlineError("schedule-action-error", "");
+    if (!this.period) {
+      showMessage("対象期間を選択してください。", "error");
+      return;
+    }
+    if (this.requestGrid?.dirty) {
+      setInlineError("schedule-action-error", "先に未保存の勤務希望を保存してください。");
+      return;
+    }
+    this.clearGenerationJob();
+    this.setGenerateRunning(true);
+    byId("generate-status").textContent = "生成ジョブを開始しています...";
+    try {
+      const job = await api<GenerationJob>(
+        `/api/periods/${this.period.id}/generate-jobs`,
+        { method: "POST" }
+      );
+      this.persistGenerationJob(job);
+      this.renderGenerateStatus(job);
+      await this.pollGenerationJob(job.job_id);
+    } catch (error) {
+      this.clearGenerationJob();
+      setInlineError(
+        "schedule-action-error",
+        error instanceof Error ? error.message : "生成できませんでした。"
+      );
+      this.setGenerateRunning(false);
+    }
+  }
+
+  private async diagnose(): Promise<void> {
+    if (!this.period) return;
+    const button = byId<HTMLButtonElement>("diagnose-schedule");
+    const status = byId("diagnose-status");
+    const originalText = button.textContent || "生成不能を診断";
+    const startedAt = Date.now();
+    const renderElapsed = () => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      status.textContent = `診断中... ${elapsed}秒経過 / 最大300秒`;
+    };
+    button.disabled = true;
+    button.textContent = "診断中...";
+    renderElapsed();
+    const timer = window.setInterval(renderElapsed, 1000);
+    try {
+      const result = await api<{
+        message?: string;
+        elapsed_seconds?: number;
+        precheck_issues?: Array<{ message: string; suggestion?: string }>;
+        warnings?: Array<{ message: string }>;
+        suggestions: Array<{
+          message: string;
+          changes: Array<{
+            employee_name: string;
+            target_date: string;
+            from: string;
+            to: string;
+          }>;
+        }>;
+      }>(`/api/periods/${this.period.id}/diagnose`, { method: "POST" });
+      const issueHtml = (result.precheck_issues || []).length
+        ? `<div class="mb-3 rounded-md border border-red-200 bg-red-50 p-3">
+            <strong>事前検証で見つかった問題</strong>
+            <ul class="mt-2 list-disc pl-5">${(result.precheck_issues || [])
+              .map(
+                (issue) =>
+                  `<li>${escapeHtml(issue.message)}${
+                    issue.suggestion ? ` ${escapeHtml(issue.suggestion)}` : ""
+                  }</li>`
+              )
+              .join("")}</ul>
+          </div>`
+        : "";
+      const warningHtml = (result.warnings || []).length
+        ? `<div class="mb-3 rounded-md border border-amber-200 bg-amber-50 p-3">
+            <strong>警告</strong>
+            <ul class="mt-2 list-disc pl-5">${(result.warnings || [])
+              .map((warning) => `<li>${escapeHtml(warning.message)}</li>`)
+              .join("")}</ul>
+          </div>`
+        : "";
+      const suggestionHtml = result.suggestions.length
+        ? `<ol class="space-y-3">${result.suggestions
+            .map(
+              (suggestion) => `<li class="rounded-md border border-blue-200 bg-blue-50 p-3">
+                <strong>${escapeHtml(suggestion.message)}</strong>
+                <ul class="mt-2 list-disc pl-5">${suggestion.changes
+                  .map((change) => {
+                    const datePrefix = change.target_date
+                      ? `${escapeHtml(change.target_date)}: `
+                      : "";
+                    return `<li>${escapeHtml(change.employee_name)} ${datePrefix}${escapeHtml(
+                      change.from
+                    )} → ${escapeHtml(change.to)}</li>`;
+                  })
+                  .join("")}</ul>
+              </li>`
+            )
+            .join("")}</ol>`
+        : "";
+      byId("warning-list").innerHTML =
+        issueHtml ||
+        warningHtml ||
+        suggestionHtml
+          ? `${issueHtml}${warningHtml}${suggestionHtml}`
+          : `<p>${escapeHtml(
+              result.message || "時間内に検証済み候補を発見できませんでした。設定条件を見直してください。"
+            )}</p>`;
+      status.textContent = `診断完了: ${result.elapsed_seconds ?? Math.round(
+        (Date.now() - startedAt) / 1000
+      )}秒`;
+    } catch (error) {
+      showMessage(error instanceof Error ? error.message : "診断できませんでした。", "error");
+      status.textContent = "診断に失敗しました。";
+    } finally {
+      window.clearInterval(timer);
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+
+  private async diagnoseStructured(): Promise<void> {
+    if (!this.period) return;
+    const button = byId<HTMLButtonElement>("diagnose-schedule");
+    const status = byId("diagnose-status");
+    const originalText = button.textContent || "生成不能を診断";
+    const startedAt = Date.now();
+    const renderElapsed = () => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      status.textContent = `診断中... ${elapsed}秒経過 / 最大300秒`;
+    };
+    button.disabled = true;
+    button.textContent = "診断中...";
+    renderElapsed();
+    const timer = window.setInterval(renderElapsed, 1000);
+    try {
+      const result = await api<{
+        message?: string;
+        elapsed_seconds?: number;
+        precheck_issues?: Array<{ message: string; suggestion?: string }>;
+        warnings?: Array<{ message: string }>;
+        diagnostic_issues?: Array<{
+          title?: string;
+          message?: string;
+          category?: string;
+          confidence?: string;
+          group_name?: string;
+          target_date?: string;
+          required_count?: number;
+          fixed_count?: number;
+          candidate_count?: number;
+          member_shifts?: string[];
+          excluded_reasons?: Array<{ reason: string; count: number }>;
+        }>;
+        recommendations?: Array<{ title?: string; message?: string }>;
+        checked_constraints?: Array<{
+          message?: string;
+          member_shifts?: string[];
+        }>;
+        suggestions?: Array<{
+          message: string;
+          changes: Array<{
+            employee_name: string;
+            target_date: string;
+            from: string;
+            to: string;
+          }>;
+        }>;
+      }>(`/api/periods/${this.period.id}/diagnose`, { method: "POST" });
+
+      const diagnosticHtml = (result.diagnostic_issues || []).length
+        ? `<div class="mb-3 space-y-3">${(result.diagnostic_issues || [])
+            .map((issue) => {
+              const meta = [
+                issue.category,
+                issue.confidence ? `信頼度: ${issue.confidence}` : "",
+                issue.target_date,
+                issue.group_name
+              ].filter(Boolean);
+              const details = [
+                issue.required_count !== undefined ? `必要: ${issue.required_count}名` : "",
+                issue.fixed_count !== undefined ? `固定済み: ${issue.fixed_count}名` : "",
+                issue.candidate_count !== undefined ? `候補: ${issue.candidate_count}名` : "",
+                issue.member_shifts?.length ? `対象勤務: ${issue.member_shifts.join(" / ")}` : ""
+              ].filter(Boolean);
+              const reasons = issue.excluded_reasons?.length
+                ? `<ul class="mt-2 list-disc pl-5">${issue.excluded_reasons
+                    .map(
+                      (reason) =>
+                        `<li>${escapeHtml(reason.reason)}: ${escapeHtml(String(reason.count))}名</li>`
+                    )
+                    .join("")}</ul>`
+                : "";
+              return `<section class="rounded-md border border-red-200 bg-red-50 p-3">
+                <div class="text-xs font-semibold text-red-700">${escapeHtml(meta.join(" / "))}</div>
+                <strong class="mt-1 block">${escapeHtml(issue.title || "生成不能の原因候補")}</strong>
+                <p class="mt-1">${escapeHtml(issue.message || "")}</p>
+                ${details.length ? `<p class="mt-2 text-sm">${escapeHtml(details.join("、"))}</p>` : ""}
+                ${reasons}
+              </section>`;
+            })
+            .join("")}</div>`
+        : "";
+      const issueHtml = !diagnosticHtml && (result.precheck_issues || []).length
+        ? `<div class="mb-3 rounded-md border border-red-200 bg-red-50 p-3">
+            <strong>事前検証で見つかった問題</strong>
+            <ul class="mt-2 list-disc pl-5">${(result.precheck_issues || [])
+              .map(
+                (issue) =>
+                  `<li>${escapeHtml(issue.message)}${
+                    issue.suggestion ? ` ${escapeHtml(issue.suggestion)}` : ""
+                  }</li>`
+              )
+              .join("")}</ul>
+          </div>`
+        : "";
+      const warningHtml = !diagnosticHtml && (result.warnings || []).length
+        ? `<div class="mb-3 rounded-md border border-amber-200 bg-amber-50 p-3">
+            <strong>警告</strong>
+            <ul class="mt-2 list-disc pl-5">${(result.warnings || [])
+              .map((warning) => `<li>${escapeHtml(warning.message)}</li>`)
+              .join("")}</ul>
+          </div>`
+        : "";
+      const recommendationHtml = (result.recommendations || []).length
+        ? `<div class="mb-3 rounded-md border border-blue-200 bg-blue-50 p-3">
+            <strong>変更案</strong>
+            <ul class="mt-2 list-disc pl-5">${(result.recommendations || [])
+              .map(
+                (item) =>
+                  `<li><strong>${escapeHtml(item.title || "変更案")}</strong>: ${escapeHtml(
+                    item.message || ""
+                  )}</li>`
+              )
+              .join("")}</ul>
+          </div>`
+        : "";
+      const checkedHtml = (result.checked_constraints || []).length
+        ? `<details class="mb-3 rounded-md border border-slate-200 bg-white p-3">
+            <summary class="cursor-pointer font-semibold">確認した条件</summary>
+            <ul class="mt-2 list-disc pl-5">${(result.checked_constraints || [])
+              .map((item) => {
+                const details = [
+                  item.message || "",
+                  item.member_shifts?.length ? `対象勤務: ${item.member_shifts.join(" / ")}` : ""
+                ].filter(Boolean);
+                return `<li>${escapeHtml(details.join("、"))}</li>`;
+              })
+              .join("")}</ul>
+          </details>`
+        : "";
+      const suggestionHtml = !diagnosticHtml && !recommendationHtml && (result.suggestions || []).length
+        ? `<ol class="space-y-3">${(result.suggestions || [])
+            .map(
+              (suggestion) => `<li class="rounded-md border border-blue-200 bg-blue-50 p-3">
+                <strong>${escapeHtml(suggestion.message)}</strong>
+                <ul class="mt-2 list-disc pl-5">${suggestion.changes
+                  .map((change) => {
+                    const datePrefix = change.target_date
+                      ? `${escapeHtml(change.target_date)}: `
+                      : "";
+                    return `<li>${escapeHtml(change.employee_name)} ${datePrefix}${escapeHtml(
+                      change.from
+                    )} → ${escapeHtml(change.to)}</li>`;
+                  })
+                  .join("")}</ul>
+              </li>`
+            )
+            .join("")}</ol>`
+        : "";
+      byId("warning-list").innerHTML =
+        diagnosticHtml ||
+        issueHtml ||
+        warningHtml ||
+        recommendationHtml ||
+        checkedHtml ||
+        suggestionHtml
+          ? `${diagnosticHtml}${issueHtml}${warningHtml}${recommendationHtml}${checkedHtml}${suggestionHtml}`
+          : `<p>${escapeHtml(
+              result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
+            )}</p>`;
+      status.textContent = `診断完了 ${result.elapsed_seconds ?? Math.round(
+        (Date.now() - startedAt) / 1000
+      )}秒`;
+    } catch (error) {
+      showMessage(error instanceof Error ? error.message : "診断できませんでした。", "error");
+      status.textContent = "診断に失敗しました。";
+    } finally {
+      window.clearInterval(timer);
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+
+  private bindActions(): void {
+    byId<HTMLFormElement>("period-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void (async () => {
+        const period = await api<Period>("/api/periods", {
+          method: "POST",
+          body: JSON.stringify({
+            year: Number(byId<HTMLInputElement>("period-year").value),
+            month: Number(byId<HTMLSelectElement>("period-month").value),
+            default_holiday_target_units: Math.round(
+              Number(byId<HTMLInputElement>("period-default-holiday").value) * 2
+            ),
+            default_max_consecutive_days: 5
+          })
+        });
+        await this.options.onPeriodCreated(period);
+        this.renderPeriodOptions();
+        byId<HTMLSelectElement>("period-select").value = period.id;
+        await this.loadPeriod(period.id);
+      })().catch((error) =>
+        setInlineError(
+          "schedule-action-error",
+          error instanceof Error ? error.message : "対象期間を追加できませんでした。"
+        )
+      );
+    });
+    byId<HTMLSelectElement>("period-select").addEventListener("change", (event) => {
+      const select = event.currentTarget as HTMLSelectElement;
+      const previous = this.period?.id || "";
+      void (async () => {
+        if (!(await confirmDiscardDrafts())) {
+          select.value = previous;
+          return;
+        }
+        await this.loadPeriod(select.value);
+      })();
+    });
+    byId("delete-period").addEventListener("click", () => {
+      void this.openDeletePeriodDialog();
+    });
+    byId<HTMLSelectElement>("version-select").addEventListener("change", (event) => {
+      const select = event.currentTarget as HTMLSelectElement;
+      const previous = this.version?.id || "";
+      void (async () => {
+        if (!(await confirmDiscardDrafts())) {
+          select.value = previous;
+          return;
+        }
+        await this.loadVersion(select.value);
+      })();
+    });
+    byId("request-fill").addEventListener("click", () => {
+      const cell = this.requestFillCell(
+        byId<HTMLSelectElement>("request-fill-shift").value
+      );
+      this.requestGrid?.setSelectionValue(
+        cell.value,
+        cell.display,
+        cell.className,
+        cell,
+        { clearSelectionAfterApply: true }
+      );
+    });
+    byId("request-range-mode").addEventListener("click", () =>
+      this.setRequestSelectionMode(!this.requestSelectionMode)
+    );
+    byId("request-clear").addEventListener("click", () =>
+      this.requestGrid?.setSelectionValue("", "")
+    );
+    byId("request-undo").addEventListener("click", () => this.requestGrid?.undo());
+    byId("request-redo").addEventListener("click", () => this.requestGrid?.redo());
+    byId("save-requests").addEventListener("click", () =>
+      void this.saveRequests().catch((error) =>
+        setInlineError("request-error", error instanceof Error ? error.message : "保存できませんでした。")
+      )
+    );
+    byId("schedule-fill").addEventListener("click", () => {
+      const shift = this.options
+        .shifts()
+        .find(
+          (item) => item.id === byId<HTMLSelectElement>("schedule-fill-shift").value
+        );
+      if (!shift) return;
+      const cell = shiftCell(
+        shift,
+        byId<HTMLInputElement>("schedule-fixed").checked
+      );
+      this.scheduleGrid?.setSelectionValue(
+        cell.value,
+        cell.display,
+        cell.className,
+        cell
+      );
+    });
+    byId("schedule-undo").addEventListener("click", () => this.scheduleGrid?.undo());
+    byId("schedule-redo").addEventListener("click", () => this.scheduleGrid?.redo());
+    byId("save-schedule-edits").addEventListener("click", () =>
+      void this.saveScheduleEdits().catch((error) =>
+        setInlineError(
+          "schedule-edit-error",
+          error instanceof Error ? error.message : "新版を保存できませんでした。"
+        )
+      )
+    );
+    byId("generate-schedule").addEventListener("click", () => void this.generate());
+    byId("diagnose-schedule").addEventListener("click", () => void this.diagnoseStructured());
+    byId("finalize-version").addEventListener("click", () => {
+      if (!this.version) return;
+      void api(`/api/versions/${this.version.id}/finalize`, { method: "POST" })
+        .then(() => {
+          showMessage("この版を確定しました。");
+          if (this.period) return this.loadPeriod(this.period.id, false);
+        })
+        .catch((error) =>
+          setInlineError(
+            "schedule-action-error",
+            error instanceof Error ? error.message : "確定できませんでした。"
+          )
+        );
+    });
+    this.bindDialogs();
+  }
+
+  private bindDialogs(): void {
+    const deleteDialog = byId<HTMLDialogElement>("delete-period-dialog");
+    const deleteInput = byId<HTMLInputElement>("delete-period-confirmation");
+    const deleteConfirm = byId<HTMLButtonElement>("delete-period-confirm");
+    const validateDeleteConfirmation = () => {
+      const expected = this.period?.start_date.slice(0, 7) || "";
+      const matches = Boolean(expected) && deleteInput.value.trim() === expected;
+      deleteConfirm.disabled = !matches;
+      deleteInput.setAttribute(
+        "aria-invalid",
+        String(deleteInput.value.length > 0 && !matches)
+      );
+    };
+    deleteInput.addEventListener("input", validateDeleteConfirmation);
+    byId("delete-period-cancel").addEventListener("click", () => {
+      deleteDialog.close();
+      byId<HTMLButtonElement>("delete-period").focus();
+    });
+    deleteDialog.addEventListener("cancel", () => {
+      byId<HTMLButtonElement>("delete-period").focus();
+    });
+    byId<HTMLFormElement>("delete-period-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!this.period || deleteConfirm.disabled) return;
+      const periodId = this.period.id;
+      deleteConfirm.disabled = true;
+      deleteConfirm.setAttribute("aria-busy", "true");
+      deleteConfirm.textContent = "削除中...";
+      setInlineError("delete-period-error", "");
+      void api<{ deleted_id: string; backup_name: string }>(
+        `/api/periods/${periodId}`,
+        {
+          method: "DELETE",
+          body: JSON.stringify({ confirmation: deleteInput.value.trim() })
+        }
+      )
+        .then(async (result) => {
+          deleteDialog.close();
+          await this.loadPeriod("", false);
+          writeUrlState(
+            { periodId: undefined, versionId: undefined },
+            "replace"
+          );
+          await this.options.onPeriodDeleted(periodId);
+          showMessage(
+            `対象期間を削除しました。削除前バックアップ: ${result.backup_name}`
+          );
+          byId<HTMLSelectElement>("period-select").focus();
+        })
+        .catch((error) => {
+          setInlineError(
+            "delete-period-error",
+            error instanceof Error ? error.message : "対象期間を削除できませんでした。"
+          );
+          deleteInput.setAttribute("aria-invalid", "true");
+        })
+        .finally(() => {
+          deleteConfirm.removeAttribute("aria-busy");
+          deleteConfirm.textContent = "完全削除する";
+          validateDeleteConfirmation();
+        });
+    });
+    byId("open-absence").addEventListener("click", () => {
+      this.openAbsenceDialog();
+    });
+    byId("absence-cancel").addEventListener("click", () =>
+      byId<HTMLDialogElement>("absence-dialog").close()
+    );
+    byId<HTMLFormElement>("absence-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submitAbsence();
+    });
+    byId("absence-relaxation-submit").addEventListener("click", () => {
+      const relaxations = this.selectedAbsenceRelaxations();
+      if (!relaxations.length) {
+        setInlineError("absence-error", "緩和候補を選択してください。");
+        return;
+      }
+      void this.submitAbsence(relaxations);
+    });
+    byId("open-local-regenerate").addEventListener("click", () => {
+      if (!this.version) return;
+      byId<HTMLDialogElement>("local-regenerate-dialog").showModal();
+      byId<HTMLInputElement>("local-start").focus();
+    });
+    byId("local-cancel").addEventListener("click", () =>
+      byId<HTMLDialogElement>("local-regenerate-dialog").close()
+    );
+    byId<HTMLFormElement>("local-regenerate-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!this.version) return;
+      const employeeId = byId<HTMLSelectElement>("local-employee").value;
+      void api<{ version: Version }>(
+        `/api/versions/${this.version.id}/local-regenerate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            start_date: byId<HTMLInputElement>("local-start").value,
+            end_date: byId<HTMLInputElement>("local-end").value,
+            employee_ids: employeeId ? [employeeId] : [],
+            fixed_assignment_ids: []
+          })
+        }
+      )
+        .then(async (result) => {
+          byId<HTMLDialogElement>("local-regenerate-dialog").close();
+          showMessage("局所再生成を新版として保存しました。");
+          if (this.period) {
+            await this.loadPeriod(this.period.id, false, result.version.id);
+          }
+        })
+        .catch((error) =>
+          setInlineError(
+            "local-error",
+            error instanceof Error ? error.message : "局所再生成できませんでした。"
+          )
+        );
+    });
+  }
+
+  private async openDeletePeriodDialog(): Promise<void> {
+    if (!this.period || !(await confirmDiscardDrafts())) return;
+    const dialog = byId<HTMLDialogElement>("delete-period-dialog");
+    const expected = this.period.start_date.slice(0, 7);
+    const finalVersions = this.period.versions.filter(
+      (version) => version.status === "FINAL"
+    ).length;
+    byId("delete-period-range").textContent =
+      `${this.period.start_date} ～ ${this.period.end_date}`;
+    byId("delete-period-requests").textContent =
+      `${this.period.requests.length}件`;
+    byId("delete-period-versions").textContent =
+      `${this.period.versions.length}件`;
+    byId("delete-period-final-versions").textContent =
+      `${finalVersions}件`;
+    byId("delete-period-expected").textContent = expected;
+    const input = byId<HTMLInputElement>("delete-period-confirmation");
+    input.value = "";
+    input.setAttribute("aria-invalid", "false");
+    byId<HTMLButtonElement>("delete-period-confirm").disabled = true;
+    setInlineError("delete-period-error", "");
+    dialog.showModal();
+    input.focus();
+  }
+}

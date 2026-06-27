@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shift-planner"
+version = "0.1.0"
+description = "介護施設向けシフト自動生成アプリ"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+  "Flask>=3.1,<4",
+  "SQLAlchemy>=2.0,<3",
+  "alembic>=1.16,<2",
+  "cryptography>=45,<47",
+  "ortools==9.15.6755",
+  "openpyxl>=3.1,<4",
+  "platformdirs>=4.3,<5",
+  "portalocker>=3.2,<4",
+  "pydantic>=2.11,<3",
+  "waitress>=3.0,<4",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4,<9",
+  "pytest-cov>=6.2,<7",
+  "ruff>=0.12,<1",
+  "mypy>=1.16,<2",
+  "pyinstaller>=6.14,<7",
+  "playwright>=1.52,<2",
+]
+
+[project.scripts]
+shift-planner = "shift_planner.launcher:main"
+
+[tool.setuptools.packages.find]
+include = ["shift_planner*"]
+
+[tool.setuptools.package-data]
+shift_planner = [
+  "templates/*.html",
+  "templates/partials/*.html",
+  "static/build/*",
+  "static/icons/*",
+  "migrations/*.py",
+  "migrations/versions/*.py",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.14"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+check_untyped_defs = true

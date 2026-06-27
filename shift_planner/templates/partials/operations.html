@@ -1,0 +1,51 @@
+<section data-panel="operations" aria-labelledby="operations-title" hidden>
+  <div class="page-heading"><div><h2 id="operations-title">保存・同期</h2><p>ローカルバックアップとNAS同期を管理します。</p></div></div>
+  <div class="grid grid-cols-2 gap-5">
+    <div class="panel">
+      <h3 class="font-semibold">バックアップ</h3>
+      <button id="create-backup" type="button" class="button-primary mt-4">今すぐ作成</button>
+      <div id="backup-list" class="mt-4 text-sm text-slate-700"></div>
+    </div>
+    <div class="panel">
+      <h3 class="font-semibold">NAS同期</h3>
+      <div class="mt-4 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
+        <dl class="space-y-2">
+          <div>
+            <dt class="font-medium">現在のNASフォルダ</dt>
+            <dd id="sync-current-root" class="break-all text-slate-700">確認中</dd>
+          </div>
+          <div>
+            <dt class="font-medium">同期データ保存先</dt>
+            <dd id="sync-data-root" class="break-all text-slate-700">確認中</dd>
+          </div>
+          <div>
+            <dt class="font-medium">同期状態</dt>
+            <dd id="sync-status" class="break-all text-slate-700">確認中</dd>
+          </div>
+        </dl>
+        <div class="mt-3">
+          <label class="block text-sm font-medium" for="sync-nas-root-input">NASパスを直接入力</label>
+          <div class="mt-1 flex flex-wrap gap-2">
+            <input id="sync-nas-root-input" type="text" class="field-input min-w-0 flex-1" placeholder="\\NAS\share\ShiftPlanner">
+            <button id="sync-save-path" type="button" class="button-secondary">このパスを保存</button>
+          </div>
+          <p class="mt-1 text-xs text-slate-600">NAS同期に使う共有フォルダのパスを貼り付けて保存してください。</p>
+        </div>
+        <p class="mt-2 text-xs text-slate-600">保存したフォルダ内に ShiftPlannerData / ShiftPlannerBackups を作成します。SQLite DBをNAS上で直接開きません。</p>
+        <p id="sync-settings-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+      </div>
+      <div class="mt-4 flex flex-wrap gap-2">
+        <button id="sync-acquire" type="button" class="button-secondary">編集ロック取得</button>
+        <button id="sync-push" type="button" class="button-primary">今すぐ同期</button>
+        <button id="sync-force-unlock" type="button" class="button-secondary">異常ロック退避</button>
+      </div>
+      <div id="sync-conflict" class="mt-4 hidden rounded-md border border-amber-300 bg-amber-50 p-3 text-sm">
+        <p class="font-semibold">NAS版とローカル版が競合しています。</p>
+        <div class="mt-3 flex gap-2">
+          <button id="resolve-local" type="button" class="button-primary">ローカル版を採用</button>
+          <button id="resolve-nas" type="button" class="button-secondary">NAS版を採用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,81 @@
+<section data-panel="schedule" aria-labelledby="schedule-title" hidden>
+  <div class="page-heading">
+    <div>
+      <h2 id="schedule-title">シフト作成</h2>
+      <p>希望入力、自動生成、勤務表編集を同じ期間で行います。</p>
+    </div>
+    <form id="period-form" class="toolbar-form">
+      <label>年<input id="period-year" name="year" type="number" min="2000" max="2100" required class="field-input w-24"></label>
+      <label>月<select id="period-month" name="month" required class="field-input w-20">
+        {% for month in range(1, 13) %}<option value="{{ month }}">{{ "%02d"|format(month) }}</option>{% endfor %}
+      </select></label>
+      <label>公休<input id="period-default-holiday" name="default_holiday" type="number" min="0" max="31" step="0.5" value="9" required class="field-input w-20"></label>
+      <button type="submit" class="button-secondary">期間追加</button>
+    </form>
+  </div>
+
+  <div class="sticky-action-bar">
+    <label class="min-w-64">対象期間<select id="period-select" class="field-input"><option value="">選択してください</option></select></label>
+    <button id="delete-period" type="button" class="button-danger" disabled>対象期間を削除</button>
+    <label class="min-w-44">保存版<select id="version-select" class="field-input"><option value="">未生成</option></select></label>
+    <button id="generate-schedule" type="button" class="button-primary">自動生成</button>
+    <button id="diagnose-schedule" type="button" class="button-secondary">生成不能を診断</button>
+    <button id="finalize-version" type="button" class="button-secondary">確定</button>
+    <a id="request-template-link" class="button-secondary pointer-events-none opacity-50" href="#">テンプレート取得</a>
+  </div>
+  <p id="schedule-action-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+  <p id="generate-status" class="mt-2 text-sm text-slate-600" aria-live="polite"></p>
+  <p id="diagnose-status" class="mt-2 text-sm text-slate-600" aria-live="polite"></p>
+
+  <div id="period-empty" class="empty-state mt-4">対象期間を選択してください。</div>
+  <div id="period-workspace" class="mt-4 space-y-4" hidden>
+    <section class="panel compact-panel" aria-labelledby="request-grid-title">
+      <div class="grid-toolbar">
+        <div><h3 id="request-grid-title">勤務希望</h3><p>コード・予約記号・勤務記号を貼り付けできます。</p></div>
+        <label>一括設定<select id="request-fill-shift" class="field-input min-w-40"></select></label>
+        <button id="request-range-mode" type="button" class="button-secondary" aria-pressed="false">複数選択</button>
+        <button id="request-fill" type="button" class="button-secondary">選択範囲へ設定</button>
+        <button id="request-clear" type="button" class="button-secondary">消去</button>
+        <button id="request-undo" type="button" class="button-secondary">元に戻す</button>
+        <button id="request-redo" type="button" class="button-secondary">やり直す</button>
+        <button id="save-requests" type="button" class="button-primary">希望を保存</button>
+      </div>
+      <div id="request-grid" class="excel-grid-scroll mt-3"></div>
+      <div id="request-status" class="grid-status" aria-live="polite">選択 0 / 未保存 0 / エラー 0</div>
+      <p id="request-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+    </section>
+
+    <section class="panel compact-panel" aria-labelledby="schedule-grid-title">
+      <div class="grid-toolbar">
+        <div><h3 id="schedule-grid-title">生成後勤務表</h3><p>編集内容は保存時に1つの新版になります。</p></div>
+        <label>勤務<select id="schedule-fill-shift" class="field-input min-w-40"></select></label>
+        <label class="checkbox-row"><input id="schedule-fixed" type="checkbox" checked>手動固定</label>
+        <button id="schedule-fill" type="button" class="button-secondary">選択範囲へ設定</button>
+        <button id="schedule-undo" type="button" class="button-secondary">元に戻す</button>
+        <button id="schedule-redo" type="button" class="button-secondary">やり直す</button>
+        <button id="save-schedule-edits" type="button" class="button-primary">新版として保存</button>
+        <a id="export-version" class="button-secondary pointer-events-none opacity-50" href="#">Excel出力</a>
+        <button id="open-absence" type="button" class="button-secondary">欠勤登録</button>
+        <button id="open-local-regenerate" type="button" class="button-secondary">局所再生成</button>
+      </div>
+      <div class="schedule-workbench mt-3">
+        <div class="schedule-grid-pane">
+          <div id="schedule-grid" class="excel-grid-scroll"><div class="empty-state">生成済みの版がありません。</div></div>
+          <div id="schedule-status" class="grid-status" aria-live="polite">選択 0 / 未保存 0 / エラー 0</div>
+          <p id="schedule-edit-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+          <div id="schedule-daily-count" class="schedule-daily-count-panel mt-3">
+            <div class="schedule-daily-count-empty">生成済み勤務表を選択すると日別勤務数を表示します。</div>
+          </div>
+        </div>
+        <aside id="schedule-summary" class="schedule-summary-panel" aria-labelledby="schedule-summary-title">
+          <div class="schedule-summary-empty">生成済み勤務表を選択すると集計を表示します。</div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="panel compact-panel">
+      <h3 class="font-semibold">警告・診断</h3>
+      <div id="warning-list" class="mt-3 text-sm text-slate-700"><p>警告はありません。</p></div>
+    </section>
+  </div>
+</section>

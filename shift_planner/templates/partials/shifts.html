@@ -1,0 +1,71 @@
+﻿<section data-panel="shifts" aria-labelledby="shifts-title" hidden>
+  <div class="page-heading">
+    <div>
+      <h2 id="shifts-title">勤務区分</h2>
+      <p>勤務区分の基本属性を管理します。使用済み勤務区分は削除せず、使用停止にします。</p>
+    </div>
+    <div class="flex gap-2">
+      <button id="shift-add" type="button" class="button-secondary">勤務追加</button>
+      <button id="shift-sort-toggle" type="button" class="button-secondary" aria-pressed="false">並べ替え</button>
+      <button id="shift-reset" type="button" class="button-secondary">全取消</button>
+      <button id="shift-save" type="button" class="button-primary">まとめて保存</button>
+    </div>
+  </div>
+  <div class="filter-bar">
+    <label>記号<input id="shift-search" type="search" class="field-input" placeholder="記号"></label>
+    <label>分類<select id="shift-category-filter" class="field-input"><option value="">すべて</option><option value="EARLY">早出</option><option value="DAY">日勤</option><option value="LATE">遅出</option><option value="NIGHT">夜勤</option><option value="POST_NIGHT">明け</option><option value="REST">休み</option><option value="PAID_LEAVE">有休</option><option value="ABSENCE">欠勤</option><option value="TRAINING">研修</option><option value="TRAVEL">出張</option><option value="OTHER">その他</option></select></label>
+    <label>所属<select id="shift-floor-filter" class="field-input"><option value="">すべて</option><option value="3F">3階</option><option value="4F">4階</option><option value="COMMON">共通</option><option value="NONE">指定なし</option></select></label>
+    <label>勤務日<select id="shift-work-day-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>必要人数<select id="shift-staffing-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>1名必須<select id="shift-required-one-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>自動配置<select id="shift-auto-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>希望のみ<select id="shift-request-only-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>パートのみ<select id="shift-part-time-only-filter" class="field-input"><option value="">すべて</option><option value="true">有</option><option value="false">無</option></select></label>
+    <label>使用状態<select id="shift-active-filter" class="field-input"><option value="">すべて</option><option value="true">使用中</option><option value="false">使用停止</option></select></label>
+    <span id="shift-dirty" class="status-chip">未保存 0</span>
+  </div>
+  <div class="master-layout shift-master-layout mt-3">
+    <div class="master-table-wrap">
+      <table class="data-table editable-table">
+        <thead>
+          <tr><th><span class="sr-only">並べ替え</span></th><th>記号</th><th>分類</th><th>所属</th><th>勤務日</th><th>必要人数</th><th>1名必須</th><th>自動配置</th><th>希望のみ</th><th>パートのみ</th><th>使用状態</th></tr>
+        </thead>
+        <tbody id="shift-table-body"></tbody>
+      </table>
+    </div>
+    <aside id="shift-detail" class="detail-panel">
+      <h3 id="shift-detail-title">詳細設定</h3>
+      <p id="shift-detail-empty" class="text-sm text-slate-600">勤務区分を選択してください。</p>
+      <div id="shift-detail-fields" class="space-y-3" hidden>
+        <section class="rounded-md border border-slate-200 p-3">
+          <h4 class="font-semibold">基本情報</h4>
+          <div class="mt-2 grid grid-cols-2 gap-2">
+            <label>コード<input id="shift-basic-code" type="text" class="field-input"></label>
+            <label>記号<input id="shift-basic-symbol" type="text" class="field-input"></label>
+            <label class="col-span-2">名称<input id="shift-basic-name" type="text" class="field-input"></label>
+            <label>分類<select id="shift-basic-category" class="field-input"></select></label>
+            <label>所属<select id="shift-basic-floor" class="field-input"></select></label>
+            <label>使用状態<select id="shift-basic-active" class="field-input"><option value="true">使用中</option><option value="false">使用停止</option></select></label>
+          </div>
+        </section>
+
+        <label>勤務別集計の人数算入先<select id="shift-credit" class="field-input"></select></label>
+        <div class="grid grid-cols-2 gap-2">
+          <label>公休単位<select id="shift-holiday-units" class="field-input"><option value="0">0</option><option value="1">0.5日</option><option value="2">1日</option></select></label>
+          <label>有休単位<select id="shift-paid-units" class="field-input"><option value="0">0</option><option value="1">0.5日</option><option value="2">1日</option></select></label>
+        </div>
+        <label class="checkbox-row"><input id="shift-work-day" type="checkbox">勤務日として連勤へ算入</label>
+        <label class="checkbox-row"><input id="shift-staffing" type="checkbox">配置時に必要人数として数える</label>
+        <label class="checkbox-row"><input id="shift-required-one" type="checkbox">この勤務を毎日1名必要とする</label>
+        <label class="checkbox-row"><input id="shift-allow-without-staffing-rule" type="checkbox">必要人数がなくても自動配置を許可</label>
+        <p class="text-xs text-slate-500">ONの場合、必要人数ルールがない日でも自動生成候補として使えます。</p>
+        <label class="checkbox-row"><input id="shift-request-only" type="checkbox">希望時のみ生成</label>
+        <label class="checkbox-row"><input id="shift-part-time-only" type="checkbox">パート職員のみ配置可</label>
+        <label class="checkbox-row"><input id="shift-night-leader" type="checkbox">夜勤リーダー勤務</label>
+        <label>翌日派生<select id="shift-successor1" class="field-input"></select></label>
+        <label>翌々日派生<select id="shift-successor2" class="field-input"></select></label>
+      </div>
+    </aside>
+  </div>
+  <p id="shift-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
+</section>
