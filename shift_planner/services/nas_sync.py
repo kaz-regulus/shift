@@ -189,6 +189,7 @@ def force_unlock() -> dict[str, Any]:
 
 
 def resolve_conflict(choice: str, conflict_dir: Path) -> dict[str, Any]:
+    choice = choice.strip().lower()
     if choice not in {"local", "nas"}:
         return {"success": False, "error": "choiceはlocalまたはnasです"}
     selected = conflict_dir / f"{choice}-version.zip"

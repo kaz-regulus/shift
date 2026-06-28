@@ -550,3 +550,46 @@ def test_nas_lock_and_conflict_preserve_both_versions(
         conflict_dir = Path(conflict["conflict_dir"])
         assert inspect_backup(conflict_dir / "nas-version.zip")
         assert inspect_backup(conflict_dir / "local-version.zip")
+
+
+def test_nas_conflict_resolution_accepts_uppercase_choice(
+    app: Flask, client, simple_period: str, tmp_path: Path
+) -> None:
+    del simple_period
+    with app.app_context():
+        base_config = app.config["APP_CONFIG"]
+        nas_root = tmp_path / "nas"
+        app.config["APP_CONFIG"] = replace(base_config, nas_root=nas_root)
+
+        assert push_workspace()["success"] is True
+        state = get_session().get(SyncState, 1)
+        assert state is not None
+        employee = get_session().query(Employee).filter_by(code="E01").one()
+        employee.name = "remote-change"
+        get_session().commit()
+        remote_backup = create_backup_zip(reason="remote-change", copy_external=False)
+        current = nas_root / "ShiftPlannerData" / "current.zip"
+        shutil.copy2(remote_backup, current)
+
+        employee.name = "local-change"
+        state.offline_dirty = True
+        get_session().commit()
+        conflict = push_workspace()
+        assert conflict["conflict"] is True
+
+        rejected = client.post(
+            "/api/sync/resolve-conflict",
+            json={"choice": "invalid", "conflict_dir": conflict["conflict_dir"]},
+        )
+        assert rejected.status_code == 409
+        assert rejected.get_json()["error"] == "choiceはlocalまたはnasです"
+
+        response = client.post(
+            "/api/sync/resolve-conflict",
+            json={"choice": "NAS", "conflict_dir": conflict["conflict_dir"]},
+        )
+
+        assert response.status_code == 200
+        assert response.get_json()["selected"] == "nas"
+        restored = get_session().query(Employee).filter_by(code="E01").one()
+        assert restored.name == "remote-change"

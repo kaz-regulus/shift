@@ -340,8 +340,8 @@ export class OperationsFeature {
         );
     });
     [
-      ["resolve-local", "LOCAL"],
-      ["resolve-nas", "NAS"]
+      ["resolve-local", "local"],
+      ["resolve-nas", "nas"]
     ].forEach(([id, choice]) => {
       byId(id).addEventListener("click", () => {
         if (!this.conflictDir) return;
@@ -352,7 +352,7 @@ export class OperationsFeature {
           .then(() => {
             this.conflictDir = null;
             byId("sync-conflict").classList.add("hidden");
-            showMessage(`${choice === "LOCAL" ? "ローカル" : "NAS"}版を採用しました。`);
+            showMessage(`${choice === "local" ? "ローカル" : "NAS"}版を採用しました。`);
             void this.renderSyncStatus();
           })
           .catch((error) =>
