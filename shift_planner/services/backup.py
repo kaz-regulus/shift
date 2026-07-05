@@ -39,6 +39,24 @@ def _sqlite_snapshot(source_path: Path, target_path: Path) -> None:
         source.close()
 
 
+def _database_sidecar_paths(database_path: Path) -> list[Path]:
+    return [
+        database_path,
+        Path(f"{database_path}-wal"),
+        Path(f"{database_path}-shm"),
+    ]
+
+
+def _check_sqlite_integrity(database_path: Path) -> None:
+    connection = sqlite3.connect(database_path)
+    try:
+        result = connection.execute("PRAGMA integrity_check").fetchone()
+        if not result or result[0] != "ok":
+            raise RuntimeError(f"SQLite整合性検査に失敗しました: {result}")
+    finally:
+        connection.close()
+
+
 def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
     config = current_app.config["APP_CONFIG"]
     config.ensure_directories()
@@ -110,11 +128,23 @@ def restore_backup_zip(path: Path) -> dict[str, Any]:
         # must finish before creating the safety backup.
         safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
         dispose_database()
-        shutil.copy2(restored_path, config.database_path)
+        for target in _database_sidecar_paths(config.database_path):
+            target.unlink(missing_ok=True)
+        temporary_target = config.database_path.with_name(f".{config.database_path.name}.restore.tmp")
+        shutil.copy2(restored_path, temporary_target)
+        temporary_target.replace(config.database_path)
+        restored_sha256 = _sha256(config.database_path)
+        if restored_sha256 != manifest.get("database_sha256"):
+            raise RuntimeError("復元したDBのチェックサムがバックアップと一致しません")
+        _check_sqlite_integrity(config.database_path)
         initialize_database(config)
+        _check_sqlite_integrity(config.database_path)
     return {
         "success": True,
         "manifest": manifest,
+        "database_sha256": manifest.get("database_sha256"),
+        "restored_database_sha256": restored_sha256,
+        "local_database_path": str(config.database_path),
         "safety_backup": str(safety_backup),
     }
 

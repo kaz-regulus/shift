@@ -123,7 +123,7 @@ export class ShiftFeature {
   private resetStore(shifts: ShiftType[]): void {
     this.unsubscribe?.();
     unregisterDraft("shift-master");
-    this.store = registerDraft("shift-master", new DraftStore(shifts));
+    this.store = registerDraft("shift-master", new DraftStore(shifts), "勤務区分");
     this.unsubscribe = this.store.subscribe((items) => {
       this.render(items);
       byId("shift-dirty").textContent = `未保存 ${this.changedCount()}`;

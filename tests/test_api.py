@@ -2120,12 +2120,81 @@ def test_health_and_page(client) -> None:
     assert 'id="sync-nas-root-input"' in page_text
     assert 'id="sync-save-path"' in page_text
     assert 'id="sync-status"' in page_text
-    assert "今すぐ同期" in page_text
+    assert 'id="sync-pull"' in page_text
+    assert 'id="sync-push"' in page_text
+    assert "NASへ保存" in page_text
+    assert "NASから読込" in page_text
+    assert 'id="sync-acquire"' not in page_text
+    assert 'id="sync-release"' not in page_text
+    assert 'id="sync-force-unlock"' not in page_text
+    assert "編集開始" not in page_text
+    assert "編集終了" not in page_text
+    assert "異常ロック退避" not in page_text
+    assert "共有へ反映" not in page_text
     assert "同期して終了" not in page_text
+    assert 'id="resolve-local"' not in page_text
+    assert 'id="resolve-nas"' not in page_text
     assert 'id="sync-save-folder"' not in page_text
     assert 'id="sync-selected-folder"' not in page_text
     assert "選択中:" not in page_text
     assert 'lang="ja"' in page.get_data(as_text=True)
+
+
+def test_browser_lifecycle_endpoints_are_safe_in_tests(client) -> None:
+    heartbeat = client.post("/api/browser/heartbeat")
+    assert heartbeat.status_code == 200
+    heartbeat_payload = heartbeat.get_json()
+    assert heartbeat_payload["success"] is True
+    assert heartbeat_payload["shutdown_enabled"] is False
+    assert heartbeat_payload["orphan_timeout_seconds"] == 30 * 60
+
+    closed = client.post("/api/browser/closed")
+    assert closed.status_code == 200
+    assert closed.get_json() == {"success": True, "shutdown_scheduled": False}
+
+
+def test_browser_lifecycle_does_not_treat_short_heartbeat_gap_as_orphan() -> None:
+    from shift_planner.services import browser_lifecycle
+
+    browser_lifecycle.reset_browser_lifecycle_for_tests()
+
+    assert browser_lifecycle.ORPHAN_TIMEOUT_SECONDS == 30 * 60
+    assert browser_lifecycle._heartbeat_is_orphaned(120.0, 0.0) is False
+    assert browser_lifecycle._heartbeat_is_orphaned(1799.0, 0.0) is False
+    assert browser_lifecycle._heartbeat_is_orphaned(1800.0, 0.0) is True
+    assert browser_lifecycle._heartbeat_is_orphaned(1800.0, None) is False
+
+
+def test_browser_close_shutdown_is_cancelled_by_new_heartbeat(monkeypatch) -> None:
+    from shift_planner.services import browser_lifecycle
+
+    browser_lifecycle.reset_browser_lifecycle_for_tests()
+    shutdown_reasons: list[str] = []
+    monkeypatch.setattr(
+        browser_lifecycle,
+        "_shutdown_process",
+        lambda app, reason: shutdown_reasons.append(reason),
+    )
+
+    with browser_lifecycle._lock:
+        browser_lifecycle._state.last_heartbeat = 101.0
+    browser_lifecycle._shutdown_if_no_new_heartbeat(
+        object(),
+        scheduled_at=100.0,
+        reason="browser-closed",
+    )
+    assert shutdown_reasons == []
+
+    with browser_lifecycle._lock:
+        browser_lifecycle._state.last_heartbeat = 99.0
+    browser_lifecycle._shutdown_if_no_new_heartbeat(
+        object(),
+        scheduled_at=100.0,
+        reason="browser-closed",
+    )
+    assert shutdown_reasons == ["browser-closed"]
+
+    browser_lifecycle.reset_browser_lifecycle_for_tests()
 
 
 def test_excel_download_names_include_period(client, simple_period: str) -> None:

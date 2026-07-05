@@ -1,5 +1,10 @@
 <section data-panel="operations" aria-labelledby="operations-title" hidden>
-  <div class="page-heading"><div><h2 id="operations-title">保存・同期</h2><p>ローカルバックアップとNAS同期を管理します。</p></div></div>
+  <div class="page-heading">
+    <div>
+      <h2 id="operations-title">保存・同期</h2>
+      <p>ローカルバックアップとNASへのスナップショット共有を管理します。</p>
+    </div>
+  </div>
   <div class="grid grid-cols-2 gap-5">
     <div class="panel">
       <h3 class="font-semibold">バックアップ</h3>
@@ -19,6 +24,14 @@
             <dd id="sync-data-root" class="break-all text-slate-700">確認中</dd>
           </div>
           <div>
+            <dt class="font-medium">ローカルDB</dt>
+            <dd id="sync-local-database" class="break-all text-slate-700">確認中</dd>
+          </div>
+          <div>
+            <dt class="font-medium">NAS版更新日時</dt>
+            <dd id="sync-remote-updated-at" class="break-all text-slate-700">確認中</dd>
+          </div>
+          <div>
             <dt class="font-medium">同期状態</dt>
             <dd id="sync-status" class="break-all text-slate-700">確認中</dd>
           </div>
@@ -29,23 +42,16 @@
             <input id="sync-nas-root-input" type="text" class="field-input min-w-0 flex-1" placeholder="\\NAS\share\ShiftPlanner">
             <button id="sync-save-path" type="button" class="button-secondary">このパスを保存</button>
           </div>
-          <p class="mt-1 text-xs text-slate-600">NAS同期に使う共有フォルダのパスを貼り付けて保存してください。</p>
+          <p class="mt-1 text-xs text-slate-600">共有フォルダのパスを貼り付けて保存してください。</p>
         </div>
         <p class="mt-2 text-xs text-slate-600">保存したフォルダ内に ShiftPlannerData / ShiftPlannerBackups を作成します。SQLite DBをNAS上で直接開きません。</p>
         <p id="sync-settings-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
       </div>
       <div class="mt-4 flex flex-wrap gap-2">
-        <button id="sync-acquire" type="button" class="button-secondary">編集ロック取得</button>
-        <button id="sync-push" type="button" class="button-primary">今すぐ同期</button>
-        <button id="sync-force-unlock" type="button" class="button-secondary">異常ロック退避</button>
+        <button id="sync-push" type="button" class="button-primary">NASへ保存</button>
+        <button id="sync-pull" type="button" class="button-secondary">NASから読込</button>
       </div>
-      <div id="sync-conflict" class="mt-4 hidden rounded-md border border-amber-300 bg-amber-50 p-3 text-sm">
-        <p class="font-semibold">NAS版とローカル版が競合しています。</p>
-        <div class="mt-3 flex gap-2">
-          <button id="resolve-local" type="button" class="button-primary">ローカル版を採用</button>
-          <button id="resolve-nas" type="button" class="button-secondary">NAS版を採用</button>
-        </div>
-      </div>
+      <p class="mt-2 text-xs text-slate-600">NASへ保存は、各タブの保存ボタンでローカルDBに保存済みの内容だけを共有します。未保存の下書きは共有されません。</p>
     </div>
   </div>
 </section>

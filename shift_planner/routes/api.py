@@ -39,7 +39,6 @@ from shift_planner.models import (
     ShiftType,
     StaffingGroupRule,
     StaffingRule,
-    SyncState,
 )
 from shift_planner.schemas import (
     AbsencePayload,
@@ -171,23 +170,6 @@ def _format_paid_leave_adjustment_message(adjustments: list[dict]) -> str:
 
 @api.after_request
 def mark_local_changes(response: Response) -> Response:
-    if (
-        request.method in {"POST", "PUT", "PATCH", "DELETE"}
-        and response.status_code < 400
-        and not request.path.startswith("/api/sync/")
-        and not request.path.endswith("/generate-jobs")
-        and request.path not in {"/api/backup", "/api/restore"}
-    ):
-        session = get_session()
-        state = session.get(SyncState, 1)
-        if not state:
-            state = SyncState(id=1)
-            session.add(state)
-        state.offline_dirty = True
-        session.commit()
-        from shift_planner.services.auto_sync import schedule_auto_sync
-
-        schedule_auto_sync(current_app, reason="api-change")
     return response
 
 
@@ -241,6 +223,20 @@ def health() -> Response:
     session = get_session()
     session.execute(select(1))
     return jsonify({"status": "ok"})
+
+
+@api.post("/browser/heartbeat")
+def browser_heartbeat() -> Response:
+    from shift_planner.services.browser_lifecycle import record_browser_heartbeat
+
+    return jsonify(record_browser_heartbeat(current_app))
+
+
+@api.post("/browser/closed")
+def browser_closed() -> Response:
+    from shift_planner.services.browser_lifecycle import record_browser_closed
+
+    return jsonify(record_browser_closed(current_app))
 
 
 @api.get("/bootstrap")
@@ -1607,6 +1603,7 @@ def diagnose(period_id: str) -> Response | tuple[Response, int]:
         period_id,
         time_limit_seconds=current_app.config["APP_CONFIG"].diagnostic_time_limit_seconds,
     )
+    session.commit()
     result["holiday_adjustments"] = holiday_adjustments
     result["holiday_adjustment_message"] = _format_holiday_adjustment_message(
         holiday_adjustments
@@ -1898,6 +1895,14 @@ def acquire_sync_lock() -> Response | tuple[Response, int]:
     return jsonify(result), 200 if result.get("success") else 409
 
 
+@api.post("/sync/pull")
+def pull_sync() -> Response | tuple[Response, int]:
+    from shift_planner.services.nas_sync import pull_workspace
+
+    result = pull_workspace()
+    return jsonify(result), 200 if result.get("success") else 409
+
+
 @api.get("/sync/status")
 def get_sync_status() -> Response:
     from shift_planner.services.auto_sync import get_auto_sync_status
@@ -1909,7 +1914,16 @@ def get_sync_status() -> Response:
 def push_sync() -> Response | tuple[Response, int]:
     from shift_planner.services.auto_sync import run_sync_now
 
-    result = run_sync_now(current_app, release_lock=False)
+    payload = request.get_json(silent=True) or {}
+    result = run_sync_now(current_app, force=bool(payload.get("force")))
+    return jsonify(result), 200 if result.get("success") else 409
+
+
+@api.post("/sync/release")
+def release_sync_lock() -> Response | tuple[Response, int]:
+    from shift_planner.services.nas_sync import release_workspace
+
+    result = release_workspace()
     return jsonify(result), 200 if result.get("success") else 409
 
 

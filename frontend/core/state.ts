@@ -26,7 +26,6 @@ export const state: {
   employeePeriod: PeriodDetail | null;
   version: Version | null;
   view: ViewName;
-  conflictDir: string | null;
 } = {
   employees: [],
   employeeSettingSummaries: [],
@@ -36,8 +35,7 @@ export const state: {
   period: null,
   employeePeriod: null,
   version: null,
-  view: "dashboard",
-  conflictDir: null
+  view: "dashboard"
 };
 
 const storageKey = "shift-planner-ui-state-v2";

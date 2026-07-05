@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { unregisterDraft } from "../core/draft";
-import type { StaffingGroupRule } from "../core/types";
+import { dirtyDraftLabels, unregisterDirtyProvider, unregisterDraft } from "../core/draft";
+import type { ShiftType, StaffingGroupRule } from "../core/types";
 import {
   buildStaffingGroupDraftsFromForm,
   buildStaffingGroupDraftsFromRules,
@@ -22,6 +22,7 @@ const staffingFeature = readFileSync(
 
 afterEach(() => {
   unregisterDraft("staffing-groups");
+  unregisterDirtyProvider("staffing-group-add-form");
   document.body.innerHTML = "";
 });
 
@@ -141,5 +142,46 @@ describe("staffing group add-style UI", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("treats pending add-form target shifts as unsaved staffing group changes", () => {
+    document.body.innerHTML = staffingTemplate;
+    const shift: ShiftType = {
+      id: "shift-1",
+      code: "DAY",
+      name: "日勤",
+      symbol: "日",
+      floor: "COMMON",
+      category: "DAY",
+      active: true,
+      display_order: 10,
+      staffing_credit_shift_id: null,
+      holiday_units: 0,
+      paid_leave_units: 0,
+      counts_as_work_day: true,
+      counts_toward_staffing: true,
+      requires_one_staffing: false,
+      allow_without_staffing_rule: false,
+      request_only: false,
+      part_time_only: false,
+      is_night_leader: false,
+      successor_day1_id: null,
+      successor_day2_id: null,
+      color_class: "shift-default"
+    };
+    const feature = new StaffingFeature({
+      groupRules: () => [],
+      shifts: () => [shift],
+      onGroupRulesSaved: vi.fn()
+    });
+
+    feature.initialize();
+    const select = document.getElementById(
+      "staffing-group-add-shift-select"
+    ) as HTMLSelectElement;
+    select.value = shift.id;
+    document.getElementById("staffing-group-add-shift")?.click();
+
+    expect(dirtyDraftLabels()).toContain("勤務グループ人数");
   });
 });

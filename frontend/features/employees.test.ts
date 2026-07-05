@@ -58,29 +58,44 @@ describe("employees tab copy", () => {
   });
 
   it("shows the permission columns as display-only labels", () => {
-    for (const label of [
+    const listHeader = employeesTemplate.slice(
+      employeesTemplate.indexOf('<table class="data-table editable-table">'),
+      employeesTemplate.indexOf('<tbody id="employee-table-body"')
+    );
+    const expectedColumns = [
+      "氏名",
+      "所属",
+      "雇用",
       "生成",
       "夜勤",
       "ヤ",
       "明早",
-      "応援",
+      "半日",
+      "有休",
       "バイト",
+      "夜勤回数",
       "禁止",
       "既定"
-    ]) {
+    ];
+    let previousIndex = -1;
+    for (const label of expectedColumns) {
       expect(employeesTemplate).toContain(`<th>${label}</th>`);
+      const index = listHeader.indexOf(`<th>${label}</th>`);
+      expect(index).toBeGreaterThan(previousIndex);
+      previousIndex = index;
     }
     expect(employeesFeature).toContain("employee-flag-badge");
-    expect(employeesFeature).toContain("can_cross_floor_support");
     expect(employeesFeature).toContain("can_extra_early");
     expect(employeesFeature).toContain("can_auto_half_day");
+    expect(employeesFeature).toContain("default_paid_leave_target_units > 0");
     expect(employeesFeature).toContain("has_restrictions");
     expect(employeesFeature).toContain("has_weekday_defaults");
   });
 
-  it("treats cross-floor support as not applicable for common employees", () => {
-    expect(employeesFeature).toContain("function supportBadge(employee: Employee)");
-    expect(employeesFeature).toContain('employee.primary_floor === "COMMON"');
+  it("keeps cross-floor support in filters and detail settings", () => {
+    expect(employeesTemplate).toContain('id="employee-support-filter"');
+    expect(employeesTemplate).toContain('id="employee-cross-floor"');
+    expect(employeesFeature).toContain('item.primary_floor !== "COMMON"');
     expect(employeesFeature).toContain("crossFloorForCommon");
     expect(employeesFeature).toContain("input.disabled = crossFloorForCommon");
     expect(employeesFeature).toContain("can_cross_floor_support: false");
@@ -96,6 +111,7 @@ describe("employees tab copy", () => {
       "夜勤可",
       "夜勤リーダー可",
       "明け出勤",
+      "応援",
       "応援可",
       "バイト可"
     ]) {
@@ -129,13 +145,13 @@ describe("employees tab copy", () => {
     expect(employeesTemplate).toContain("退職済み");
   });
 
-  it("removes bulk selection, holiday, paid leave, and operation columns from the employee list", () => {
+  it("removes bulk selection, holiday, support, and operation columns from the employee list", () => {
     const listHeader = employeesTemplate.slice(
       employeesTemplate.indexOf('<table class="data-table editable-table">'),
       employeesTemplate.indexOf('<tbody id="employee-table-body"')
     );
     expect(listHeader).not.toContain("<th>公休</th>");
-    expect(listHeader).not.toContain("<th>有休</th>");
+    expect(listHeader).not.toContain("<th>応援</th>");
     expect(listHeader).not.toContain("<th>操作</th>");
     expect(employeesTemplate).not.toContain("employee-bulk-enable");
     expect(employeesTemplate).not.toContain("employee-bulk-disable");

@@ -27,7 +27,6 @@ from shift_planner.models import (
     ScheduleVersion,
     ShiftRequest,
     ShiftType,
-    SyncState,
 )
 from shift_planner.services.backup import (
     create_backup_zip,
@@ -42,7 +41,7 @@ from shift_planner.services.excel import (
     import_master_workbook,
     import_request_workbook,
 )
-from shift_planner.services.nas_sync import acquire_workspace, push_workspace
+from shift_planner.services.nas_sync import push_workspace
 
 
 def test_master_template_has_required_sheets(app: Flask) -> None:
@@ -515,7 +514,7 @@ def test_restore_creates_safety_backup(app: Flask, simple_period: str) -> None:
         assert inspect_backup(Path(result["safety_backup"]))["reason"] == "before-restore"
 
 
-def test_nas_lock_and_conflict_preserve_both_versions(
+def test_nas_push_writes_snapshot_without_edit_lock(
     app: Flask, simple_period: str, tmp_path: Path
 ) -> None:
     del simple_period
@@ -524,32 +523,13 @@ def test_nas_lock_and_conflict_preserve_both_versions(
         nas_root = tmp_path / "nas"
         app.config["APP_CONFIG"] = replace(base_config, nas_root=nas_root)
 
-        first_push = push_workspace()
-        assert first_push["success"] is True
-        first_acquire = acquire_workspace()
-        assert first_acquire["success"] is True
-        locked_acquire = acquire_workspace()
-        assert locked_acquire["success"] is False
-        assert locked_acquire["lock"]["pid"]
-
-        state = get_session().get(SyncState, 1)
-        assert state is not None
         employee = get_session().query(Employee).filter_by(code="E01").one()
-        employee.name = "remote-change"
-        get_session().commit()
-        remote_backup = create_backup_zip(reason="remote-change", copy_external=False)
-        current = nas_root / "ShiftPlannerData" / "current.zip"
-        shutil.copy2(remote_backup, current)
-
         employee.name = "local-change"
-        state.offline_dirty = True
         get_session().commit()
-        conflict = push_workspace()
-        assert conflict["success"] is False
-        assert conflict["conflict"] is True
-        conflict_dir = Path(conflict["conflict_dir"])
-        assert inspect_backup(conflict_dir / "nas-version.zip")
-        assert inspect_backup(conflict_dir / "local-version.zip")
+        pushed = push_workspace()
+        assert pushed["success"] is True
+        assert (nas_root / "ShiftPlannerData" / "current.zip").exists()
+        assert not (nas_root / "ShiftPlannerData" / "edit.lock").exists()
 
 
 def test_nas_conflict_resolution_accepts_uppercase_choice(
@@ -561,32 +541,29 @@ def test_nas_conflict_resolution_accepts_uppercase_choice(
         nas_root = tmp_path / "nas"
         app.config["APP_CONFIG"] = replace(base_config, nas_root=nas_root)
 
-        assert push_workspace()["success"] is True
-        state = get_session().get(SyncState, 1)
-        assert state is not None
         employee = get_session().query(Employee).filter_by(code="E01").one()
         employee.name = "remote-change"
         get_session().commit()
-        remote_backup = create_backup_zip(reason="remote-change", copy_external=False)
-        current = nas_root / "ShiftPlannerData" / "current.zip"
-        shutil.copy2(remote_backup, current)
+        nas_backup = create_backup_zip(reason="remote-change", copy_external=False)
+        conflict_dir = nas_root / "ShiftPlannerData" / "conflicts" / "manual"
+        conflict_dir.mkdir(parents=True)
+        shutil.copy2(nas_backup, conflict_dir / "nas-version.zip")
 
         employee.name = "local-change"
-        state.offline_dirty = True
         get_session().commit()
-        conflict = push_workspace()
-        assert conflict["conflict"] is True
+        local_backup = create_backup_zip(reason="local-change", copy_external=False)
+        shutil.copy2(local_backup, conflict_dir / "local-version.zip")
 
         rejected = client.post(
             "/api/sync/resolve-conflict",
-            json={"choice": "invalid", "conflict_dir": conflict["conflict_dir"]},
+            json={"choice": "invalid", "conflict_dir": str(conflict_dir)},
         )
         assert rejected.status_code == 409
         assert rejected.get_json()["error"] == "choiceはlocalまたはnasです"
 
         response = client.post(
             "/api/sync/resolve-conflict",
-            json={"choice": "NAS", "conflict_dir": conflict["conflict_dir"]},
+            json={"choice": "NAS", "conflict_dir": str(conflict_dir)},
         )
 
         assert response.status_code == 200

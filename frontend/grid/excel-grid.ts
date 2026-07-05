@@ -40,6 +40,7 @@ export type GridFocusedCell = {
 
 export type ExcelGridOptions = {
   key: string;
+  label?: string;
   container: HTMLElement;
   rows: GridRow[];
   columns: GridColumn[];
@@ -90,7 +91,11 @@ export class ExcelGrid {
 
   constructor(options: ExcelGridOptions) {
     this.options = options;
-    this.store = registerDraft(options.key, new DraftStore(options.values));
+    this.store = registerDraft(
+      options.key,
+      new DraftStore(options.values),
+      options.label || options.key
+    );
     this.unsubscribe = this.store.subscribe(() => {
       this.render();
       this.emitStatus();

@@ -79,13 +79,6 @@ function targetBadge(value: boolean): string {
   return `<span class="${className}">${label}</span>`;
 }
 
-function supportBadge(employee: Employee): string {
-  if (employee.primary_floor === "COMMON") {
-    return `<span class="employee-flag-badge" title="共通職員は応援可の設定に関係なく全所属へ配置可能です">-</span>`;
-  }
-  return yesNoBadge(employee.can_cross_floor_support);
-}
-
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -278,7 +271,7 @@ export class EmployeeFeature {
   private resetStore(employees: Employee[]): void {
     this.unsubscribe?.();
     unregisterDraft("employee-master");
-    this.store = registerDraft("employee-master", new DraftStore(employees));
+    this.store = registerDraft("employee-master", new DraftStore(employees), "職員");
     this.unsubscribe = this.store.subscribe((items) => {
       this.render(items);
     });
@@ -385,7 +378,8 @@ export class EmployeeFeature {
           <td>${yesNoBadge(employee.can_work_night)}</td>
           <td>${yesNoBadge(employee.can_be_night_leader)}</td>
           <td>${yesNoBadge(employee.can_after_night_work)}</td>
-          <td>${supportBadge(employee)}</td>
+          <td>${yesNoBadge(employee.can_auto_half_day)}</td>
+          <td>${yesNoBadge(employee.default_paid_leave_target_units > 0)}</td>
           <td>${yesNoBadge(employee.can_extra_early)}</td>
           <td>${escapeHtml(nightSummary)}</td>
           <td>${presenceBadge(Boolean(summary?.has_restrictions))}</td>

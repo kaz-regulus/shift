@@ -8,9 +8,8 @@ from uuid import uuid4
 
 from flask import Flask
 
-from shift_planner.db import get_session
 from shift_planner.domain import SolverStatus
-from shift_planner.models import SyncState
+from shift_planner.db import get_session
 from shift_planner.services.auto_sync import schedule_auto_sync
 from shift_planner.services.precheck import (
     adjust_period_holiday_targets_to_fixed_requests,
@@ -158,13 +157,7 @@ def _format_paid_leave_adjustment_message(adjustments: list[dict[str, Any]]) -> 
 
 
 def _mark_local_changes() -> None:
-    session = get_session()
-    state = session.get(SyncState, 1)
-    if not state:
-        state = SyncState(id=1)
-        session.add(state)
-    state.offline_dirty = True
-    session.commit()
+    return None
 
 
 def _run_generation_job(app: Flask, job_id: str) -> None:

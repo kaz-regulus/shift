@@ -1,6 +1,12 @@
 import { api, ApiRequestError } from "../core/api";
 import { byId, escapeHtml, setInlineError, showMessage } from "../core/dom";
-import { DraftStore, registerDraft, unregisterDraft } from "../core/draft";
+import {
+  DraftStore,
+  notifyDirtyProvidersChanged,
+  registerDirtyProvider,
+  registerDraft,
+  unregisterDraft
+} from "../core/draft";
 import { shiftDisplay, shiftTitle } from "../core/shift-display";
 import { persistUi } from "../core/state";
 import type { ShiftType, StaffingGroupRule } from "../core/types";
@@ -196,6 +202,7 @@ export class StaffingFeature {
   private options: StaffingFeatureOptions;
   private groupStore: DraftStore<StaffingGroupDraftState> | null = null;
   private unsubscribeGroups: (() => void) | null = null;
+  private unregisterNewGroupDirtyProvider: (() => void) | null = null;
   private newGroup: NewGroupFormState = {
     name: defaultGroupName,
     memberShiftTypeIds: [],
@@ -209,6 +216,7 @@ export class StaffingFeature {
   }
 
   initialize(): void {
+    this.registerNewGroupDirtyProvider();
     this.bindFilters();
     this.bindActions();
     this.renderShiftFilter();
@@ -227,13 +235,46 @@ export class StaffingFeature {
     unregisterDraft("staffing-groups");
     const store = registerDraft(
       "staffing-groups",
-      new DraftStore(buildStaffingGroupDraftsFromRules(rules))
+      new DraftStore(buildStaffingGroupDraftsFromRules(rules)),
+      "勤務グループ人数"
     );
     this.groupStore = store;
     this.unsubscribeGroups = store.subscribe((items) => {
       this.renderGroups(items);
       this.updateGroupStatus();
     });
+  }
+
+  private registerNewGroupDirtyProvider(): void {
+    this.unregisterNewGroupDirtyProvider?.();
+    this.unregisterNewGroupDirtyProvider = registerDirtyProvider(
+      "staffing-group-add-form",
+      "勤務グループ人数",
+      () => this.hasPendingNewGroupForm(),
+      () => this.resetNewGroupForm()
+    );
+  }
+
+  private hasPendingNewGroupForm(): boolean {
+    return (
+      normalizeGroupName(this.newGroup.name) !== defaultGroupName ||
+      this.newGroup.memberShiftTypeIds.length > 0 ||
+      this.newGroup.weekdays.length > 0 ||
+      this.newGroup.minCount !== 1 ||
+      this.newGroup.active !== true
+    );
+  }
+
+  private resetNewGroupForm(): void {
+    this.newGroup = {
+      name: defaultGroupName,
+      memberShiftTypeIds: [],
+      weekdays: [],
+      minCount: 1,
+      active: true
+    };
+    this.renderNewGroupForm();
+    notifyDirtyProvidersChanged();
   }
 
   private updateGroupStatus(): void {
@@ -393,6 +434,7 @@ export class StaffingFeature {
             (id) => id !== shiftId
           );
           this.renderNewGroupForm();
+          notifyDirtyProvidersChanged();
         });
       });
     weekdayList
@@ -402,6 +444,7 @@ export class StaffingFeature {
           const weekday = Number(button.dataset.removeNewWeekday);
           this.newGroup.weekdays = this.newGroup.weekdays.filter((item) => item !== weekday);
           this.renderNewGroupForm();
+          notifyDirtyProvidersChanged();
         });
       });
   }
@@ -673,18 +716,22 @@ export class StaffingFeature {
     byId("staffing-group-add").addEventListener("click", () => this.addGroupRulesFromForm());
     byId<HTMLInputElement>("staffing-group-add-name").addEventListener("input", (event) => {
       this.newGroup.name = (event.currentTarget as HTMLInputElement).value;
+      notifyDirtyProvidersChanged();
     });
     byId<HTMLInputElement>("staffing-group-add-min-count").addEventListener("input", (event) => {
       this.newGroup.minCount = Number((event.currentTarget as HTMLInputElement).value);
+      notifyDirtyProvidersChanged();
     });
     byId<HTMLSelectElement>("staffing-group-add-active").addEventListener("change", (event) => {
       this.newGroup.active = (event.currentTarget as HTMLSelectElement).value === "true";
+      notifyDirtyProvidersChanged();
     });
     byId("staffing-group-add-shift").addEventListener("click", () => {
       const shiftId = byId<HTMLSelectElement>("staffing-group-add-shift-select").value;
       if (shiftId && !this.newGroup.memberShiftTypeIds.includes(shiftId)) {
         this.newGroup.memberShiftTypeIds.push(shiftId);
         this.renderNewGroupForm();
+        notifyDirtyProvidersChanged();
       }
     });
     byId("staffing-group-add-weekday").addEventListener("click", () => {
@@ -692,9 +739,13 @@ export class StaffingFeature {
       if (!Number.isNaN(weekday) && !this.newGroup.weekdays.includes(weekday)) {
         this.newGroup.weekdays.push(weekday);
         this.renderNewGroupForm();
+        notifyDirtyProvidersChanged();
       }
     });
-    byId("staffing-group-reset").addEventListener("click", () => this.groupStore?.reset());
+    byId("staffing-group-reset").addEventListener("click", () => {
+      this.groupStore?.reset();
+      this.resetNewGroupForm();
+    });
     byId("staffing-group-save").addEventListener("click", () => void this.saveGroups());
     document.addEventListener("keydown", (event) => {
       const section = document.getElementById("staffing-group-section");
@@ -734,14 +785,7 @@ export class StaffingFeature {
     this.groupStore?.mutate((state) => {
       state.weekdayGroups.push(...groups);
     });
-    this.newGroup = {
-      name: defaultGroupName,
-      memberShiftTypeIds: [],
-      weekdays: [],
-      minCount: 1,
-      active: true
-    };
-    this.renderNewGroupForm();
+    this.resetNewGroupForm();
   }
 
   private async saveGroups(): Promise<void> {

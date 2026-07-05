@@ -1,6 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DraftStore } from "./draft";
+import {
+  dirtyDraftCount,
+  dirtyDraftLabels,
+  DraftStore,
+  hasDirtyDrafts,
+  registerDirtyProvider,
+  registerDraft,
+  resetDirtyDrafts,
+  unregisterDirtyProvider,
+  unregisterDraft
+} from "./draft";
+
+afterEach(() => {
+  unregisterDraft("label-test");
+  unregisterDirtyProvider("provider-test");
+});
 
 describe("DraftStore", () => {
   it("tracks, undoes, redoes and resets changes", () => {
@@ -39,5 +54,37 @@ describe("DraftStore", () => {
     expect(store.value.name).toBe("typing");
     expect(store.dirty).toBe(true);
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("reports dirty draft labels and provider labels", () => {
+    const store = registerDraft(
+      "label-test",
+      new DraftStore({ enabled: false }),
+      "勤務区分"
+    );
+    let pendingForm = true;
+    let resetCalled = false;
+    registerDirtyProvider(
+      "provider-test",
+      "勤務グループ人数",
+      () => pendingForm,
+      () => {
+        resetCalled = true;
+        pendingForm = false;
+      }
+    );
+
+    store.mutate((value) => {
+      value.enabled = true;
+    });
+
+    expect(hasDirtyDrafts()).toBe(true);
+    expect(dirtyDraftCount()).toBe(2);
+    expect(dirtyDraftLabels()).toEqual(["勤務区分", "勤務グループ人数"]);
+
+    resetDirtyDrafts();
+
+    expect(resetCalled).toBe(true);
+    expect(hasDirtyDrafts()).toBe(false);
   });
 });

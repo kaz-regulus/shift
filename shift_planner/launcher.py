@@ -22,24 +22,20 @@ def main() -> None:
     app = create_app(config)
     with app.app_context():
         ensure_default_shift_types()
-        if config.nas_root:
-            from shift_planner.services.nas_sync import acquire_workspace
+        try:
+            from shift_planner.services.updater import schedule_staged_update, stage_update
 
-            acquire_workspace()
-            try:
-                from shift_planner.services.updater import schedule_staged_update, stage_update
-
-                update = stage_update()
-                if update.get("success") and update.get("update_available"):
-                    scheduled = schedule_staged_update(Path(str(update["staged_path"])))
-                    if scheduled.get("scheduled"):
-                        return
-            except Exception as error:
-                logger.exception("Automatic update check failed")
-                (config.data_dir / "update-error.log").write_text(
-                    f"{type(error).__name__}: {error}",
-                    encoding="utf-8",
-                )
+            update = stage_update()
+            if update.get("success") and update.get("update_available"):
+                scheduled = schedule_staged_update(Path(str(update["staged_path"])))
+                if scheduled.get("scheduled"):
+                    return
+        except Exception as error:
+            logger.exception("Automatic update check failed")
+            (config.data_dir / "update-error.log").write_text(
+                f"{type(error).__name__}: {error}",
+                encoding="utf-8",
+            )
 
     def shutdown_tasks() -> None:
         with app.app_context():
@@ -47,12 +43,8 @@ def main() -> None:
                 from shift_planner.services.backup import create_backup_zip
 
                 create_backup_zip(reason="application-exit")
-                if app.config["APP_CONFIG"].nas_root:
-                    from shift_planner.services.nas_sync import push_workspace
-
-                    push_workspace(release_lock=True, reason="application-exit-sync")
             except Exception:
-                logger.exception("Shutdown backup or NAS synchronization failed")
+                logger.exception("Shutdown backup failed")
 
     atexit.register(shutdown_tasks)
 

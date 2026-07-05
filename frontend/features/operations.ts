@@ -1,4 +1,5 @@
 import { api } from "../core/api";
+import { dirtyDraftLabels } from "../core/draft";
 import { byId, escapeHtml, setInlineError, showMessage } from "../core/dom";
 import type { PeriodDetail } from "../core/types";
 
@@ -17,17 +18,25 @@ type SyncSettings = {
 
 type SyncStatus = {
   configured: boolean;
-  state: "idle" | "pending" | "syncing" | "failed" | "conflict" | "offline";
-  last_synced_at: string | null;
+  state: "idle" | "failed" | "offline";
+  remote_snapshot_id: string | null;
+  remote_current_updated_at: string | null;
+  last_pushed_at: string | null;
+  last_pulled_at: string | null;
   last_error: string | null;
-  conflict_dir?: string | null;
-  offline_dirty: boolean;
-  last_conflict_at?: string | null;
+  remote_changed: boolean;
+  data_root: string | null;
+  local_database_path: string | null;
 };
+
+function reloadAfterSyncPull(): void {
+  const url = new URL(window.location.href);
+  url.searchParams.set("_syncReload", String(Date.now()));
+  window.location.replace(url.toString());
+}
 
 export class OperationsFeature {
   private options: OperationsFeatureOptions;
-  private conflictDir: string | null = null;
   private syncStatusTimer: number | null = null;
 
   constructor(options: OperationsFeatureOptions) {
@@ -285,7 +294,7 @@ export class OperationsFeature {
         .catch((error) =>
           setInlineError(
             "sync-settings-error",
-            error instanceof Error ? error.message : "NASフォルダを保存できませんでした。"
+            error instanceof Error ? error.message : "NASパスを保存できませんでした。"
           )
         )
         .finally(() => {
@@ -293,78 +302,72 @@ export class OperationsFeature {
           button.textContent = "このパスを保存";
         });
     });
-    byId("sync-acquire").addEventListener("click", () => {
-      void api<{ warning?: string; conflict_dir?: string }>("/api/sync/acquire", {
-        method: "POST"
-      })
+
+    byId("sync-pull").addEventListener("click", () => {
+      const button = byId<HTMLButtonElement>("sync-pull");
+      button.disabled = true;
+      button.textContent = "取得中...";
+      void api<{ message?: string }>("/api/sync/pull", { method: "POST" })
         .then((result) => {
-          this.conflictDir = result.conflict_dir || null;
-          byId("sync-conflict").classList.toggle("hidden", !this.conflictDir);
-          showMessage(result.warning || "NAS編集ロックを取得しました。");
-          void this.renderSyncStatus();
+          showMessage(result.message || "NAS版を取得しました。");
+          reloadAfterSyncPull();
         })
         .catch((error) => {
-          const payload = (error as { payload?: { conflict_dir?: string } }).payload;
-          this.conflictDir = payload?.conflict_dir || null;
-          byId("sync-conflict").classList.toggle("hidden", !this.conflictDir);
-          showMessage(error instanceof Error ? error.message : "ロックを取得できませんでした。", "error");
+          showMessage(error instanceof Error ? error.message : "NASから読み込めませんでした。", "error");
           void this.renderSyncStatus();
+        })
+        .finally(() => {
+          button.disabled = false;
+          button.textContent = "NASから読込";
         });
     });
+
     byId("sync-push").addEventListener("click", () => {
+      const unsavedLabels = dirtyDraftLabels();
+      if (unsavedLabels.length > 0) {
+        showMessage(
+          `未保存の変更があります: ${unsavedLabels.join("、")}。先に各タブの保存ボタンで保存してからNASへ保存してください。`,
+          "error"
+        );
+        return;
+      }
       const button = byId<HTMLButtonElement>("sync-push");
       button.disabled = true;
-      button.textContent = "同期中...";
-      void api<{ message?: string }>("/api/sync/push", { method: "POST" })
+      button.textContent = "保存中...";
+      const push = (force: boolean) =>
+        api<{ message?: string; remote_changed?: boolean }>("/api/sync/push", {
+          method: "POST",
+          body: JSON.stringify({ force })
+        });
+      void push(false)
+        .catch((error) => {
+          const maybeRemoteChanged =
+            typeof error === "object" &&
+            error !== null &&
+            "payload" in error &&
+            Boolean((error as { payload?: { remote_changed?: boolean } }).payload?.remote_changed);
+          if (
+            maybeRemoteChanged &&
+            window.confirm("NAS版が前回読込後に更新されています。上書きしますか？")
+          ) {
+            return push(true);
+          }
+          throw error;
+        })
         .then(async (result) => {
-          showMessage(result.message || "NASへ同期しました。");
+          showMessage(result.message || "NASへ保存しました。");
           await this.renderSyncStatus();
         })
         .catch((error) =>
-          showMessage(error instanceof Error ? error.message : "同期できませんでした。", "error")
+          showMessage(error instanceof Error ? error.message : "NASへ保存できませんでした。", "error")
         )
         .finally(() => {
           button.disabled = false;
-          button.textContent = "今すぐ同期";
+          button.textContent = "NASへ保存";
           void this.renderSyncStatus();
         });
     });
-    byId("sync-force-unlock").addEventListener("click", () => {
-      void api("/api/sync/force-unlock", { method: "POST" })
-        .then(() => showMessage("異常ロックを退避しました。"))
-        .catch((error) =>
-          showMessage(
-            error instanceof Error ? error.message : "異常ロックを退避できませんでした。",
-            "error"
-          )
-        );
-    });
-    [
-      ["resolve-local", "local"],
-      ["resolve-nas", "nas"]
-    ].forEach(([id, choice]) => {
-      byId(id).addEventListener("click", () => {
-        if (!this.conflictDir) return;
-        void api("/api/sync/resolve-conflict", {
-          method: "POST",
-          body: JSON.stringify({ choice, conflict_dir: this.conflictDir })
-        })
-          .then(() => {
-            this.conflictDir = null;
-            byId("sync-conflict").classList.add("hidden");
-            showMessage(`${choice === "local" ? "ローカル" : "NAS"}版を採用しました。`);
-            void this.renderSyncStatus();
-          })
-          .catch((error) =>
-            showMessage(
-              error instanceof Error ? error.message : "競合を解決できませんでした。",
-              "error"
-            )
-          );
-      });
-    });
   }
-
   private async renderSyncSettings(): Promise<void> {
     try {
       const settings = await api<SyncSettings>("/api/sync/settings");
@@ -385,14 +388,16 @@ export class OperationsFeature {
   private async renderSyncStatus(): Promise<void> {
     try {
       const status = await api<SyncStatus>("/api/sync/status");
-      if (status.state === "conflict") {
-        this.conflictDir = status.conflict_dir || null;
-      } else {
-        this.conflictDir = null;
-      }
       byId("sync-status").textContent = this.formatSyncStatus(status);
+      const localDatabase = document.getElementById("sync-local-database");
+      if (localDatabase) localDatabase.textContent = status.local_database_path || "未確認";
+      const remoteUpdatedAt = document.getElementById("sync-remote-updated-at");
+      if (remoteUpdatedAt) {
+        remoteUpdatedAt.textContent = status.remote_current_updated_at
+          ? new Date(status.remote_current_updated_at).toLocaleString()
+          : "未保存";
+      }
       setInlineError("sync-settings-error", status.last_error || "");
-      byId("sync-conflict").classList.toggle("hidden", status.state !== "conflict");
     } catch (error) {
       byId("sync-status").textContent = "確認できませんでした";
       setInlineError(
@@ -404,15 +409,17 @@ export class OperationsFeature {
 
   private formatSyncStatus(status: SyncStatus): string {
     if (!status.configured) return "未設定";
-    const lastSynced = status.last_synced_at
-      ? `（最終同期 ${new Date(status.last_synced_at).toLocaleString()}）`
+    if (status.state === "offline") return "NASへ接続できません";
+    if (status.state === "failed") return "NAS同期でエラーがあります";
+    if (status.remote_changed) return "NAS版が前回読込後に更新されています";
+    const pushed = status.last_pushed_at
+      ? `最終保存 ${new Date(status.last_pushed_at).toLocaleString()}`
       : "";
-    if (status.state === "pending") return "自動同期待機中";
-    if (status.state === "syncing") return "同期中";
-    if (status.state === "conflict") return "NAS版と競合しています";
-    if (status.state === "offline") return "NASへ接続できないため未同期";
-    if (status.state === "failed") return "同期に失敗しました";
-    if (status.offline_dirty) return "未同期の変更があります";
-    return `同期済み${lastSynced}`;
+    const pulled = status.last_pulled_at
+      ? `最終読込 ${new Date(status.last_pulled_at).toLocaleString()}`
+      : "";
+    return [pushed, pulled].filter(Boolean).join(" / ") || "NAS同期先を確認済み";
   }
 }
+
+

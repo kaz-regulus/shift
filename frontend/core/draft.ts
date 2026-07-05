@@ -92,29 +92,88 @@ export class DraftStore<T> {
   }
 }
 
-const stores = new Map<string, DraftStore<unknown>>();
+type DraftRegistration = {
+  store: DraftStore<unknown>;
+  label: string;
+};
 
-export function registerDraft<T>(key: string, store: DraftStore<T>): DraftStore<T> {
-  stores.set(key, store as DraftStore<unknown>);
+type DirtyProvider = {
+  label: string;
+  isDirty: () => boolean;
+  reset?: () => void;
+};
+
+const stores = new Map<string, DraftRegistration>();
+const dirtyProviders = new Map<string, DirtyProvider>();
+
+function emitDraftChange(): void {
   window.dispatchEvent(new CustomEvent("shiftplanner:draftchange"));
+}
+
+function uniqueLabels(labels: string[]): string[] {
+  return [...new Set(labels)];
+}
+
+export function registerDraft<T>(
+  key: string,
+  store: DraftStore<T>,
+  label = key
+): DraftStore<T> {
+  stores.set(key, { store: store as DraftStore<unknown>, label });
+  emitDraftChange();
   return store;
 }
 
 export function unregisterDraft(key: string): void {
   stores.delete(key);
-  window.dispatchEvent(new CustomEvent("shiftplanner:draftchange"));
+  emitDraftChange();
+}
+
+export function registerDirtyProvider(
+  key: string,
+  label: string,
+  isDirty: () => boolean,
+  reset?: () => void
+): () => void {
+  dirtyProviders.set(key, { label, isDirty, reset });
+  emitDraftChange();
+  return () => unregisterDirtyProvider(key);
+}
+
+export function unregisterDirtyProvider(key: string): void {
+  dirtyProviders.delete(key);
+  emitDraftChange();
+}
+
+export function notifyDirtyProvidersChanged(): void {
+  emitDraftChange();
+}
+
+export function dirtyDraftLabels(): string[] {
+  const labels: string[] = [];
+  for (const { store, label } of stores.values()) {
+    if (store.dirty) labels.push(label);
+  }
+  for (const provider of dirtyProviders.values()) {
+    if (provider.isDirty()) labels.push(provider.label);
+  }
+  return uniqueLabels(labels);
 }
 
 export function hasDirtyDrafts(): boolean {
-  return [...stores.values()].some((store) => store.dirty);
+  return dirtyDraftLabels().length > 0;
 }
 
 export function dirtyDraftCount(): number {
-  return [...stores.values()].filter((store) => store.dirty).length;
+  return dirtyDraftLabels().length;
 }
 
 export function resetDirtyDrafts(): void {
-  for (const store of stores.values()) {
+  for (const { store } of stores.values()) {
     if (store.dirty) store.reset();
   }
+  for (const provider of dirtyProviders.values()) {
+    if (provider.isDirty() && provider.reset) provider.reset();
+  }
+  emitDraftChange();
 }

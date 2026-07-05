@@ -28,6 +28,32 @@ let staffingFeature: StaffingFeature;
 let scheduleFeature: ScheduleFeature;
 let operationsFeature: OperationsFeature;
 
+function startBrowserLifecycleHeartbeat(): void {
+  const heartbeat = () => {
+    void fetch("/api/browser/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      keepalive: true
+    }).catch(() => undefined);
+  };
+  heartbeat();
+  window.setInterval(heartbeat, 10_000);
+  window.addEventListener("pagehide", () => {
+    const payload = new Blob(["{}"], { type: "application/json" });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/browser/closed", payload);
+      return;
+    }
+    void fetch("/api/browser/closed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      keepalive: true
+    }).catch(() => undefined);
+  });
+}
+
 function applyPersistedFilters(): void {
   const filters = loadPersistedUi().filters || {};
   const ids: Record<string, string> = {
@@ -175,6 +201,7 @@ async function initialize(): Promise<void> {
 
   window.addEventListener("shiftplanner:draftchange", updateDirtyStatus);
   updateDirtyStatus();
+  startBrowserLifecycleHeartbeat();
   byId("connection-status").textContent = "接続済み";
 }
 

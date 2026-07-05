@@ -757,6 +757,7 @@ export class ScheduleFeature {
     }
     this.requestGrid = new ExcelGrid({
       key: `requests:${this.period.id}`,
+      label: "勤務希望",
       container: byId("request-grid"),
       rows: this.gridRows(employees),
       columns: this.gridColumns(this.period),
@@ -923,6 +924,7 @@ export class ScheduleFeature {
     });
     this.scheduleGrid = new ExcelGrid({
       key: `schedule:${this.version.id}`,
+      label: "生成後勤務表",
       container: byId("schedule-grid"),
       rows: this.gridRows(employees),
       columns: this.gridColumns(this.period),
