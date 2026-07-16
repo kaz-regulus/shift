@@ -48,6 +48,7 @@ from shift_planner.schemas import (
     EmployeePayload,
     EmployeeRestrictionPayload,
     ExternalNightLeaderPayload,
+    GeneratePayload,
     LocalRegeneratePayload,
     PartTimePatternPayload,
     PartWeeklyDefaultsPayload,
@@ -65,9 +66,16 @@ from shift_planner.services.employees import next_employee_code, sync_night_capa
 from shift_planner.services.precheck import (
     adjust_period_holiday_targets_to_fixed_requests,
     adjust_period_paid_leave_targets_to_fixed_requests,
+    precheck_context,
+    suggestions_from_precheck,
 )
+from shift_planner.services.period_settings import ensure_period_employee_settings
 from shift_planner.services.request_day_shifts import (
     is_request_day_shift_allowed,
+)
+from shift_planner.services.scheduling_context import SchedulingInputError, load_context
+from shift_planner.services.staffing_group_relaxations import (
+    validate_staffing_group_relaxations,
 )
 
 api = Blueprint("api", __name__)
@@ -182,6 +190,52 @@ def validation_error(error: ValidationError) -> tuple[Response, int]:
             }
         ),
         400,
+    )
+
+
+def generation_relaxation_error(message: str) -> tuple[Response, int]:
+    return jsonify({"error": message}), 422
+
+
+def prepare_generation_relaxations(
+    session: Session,
+    period_id: str,
+    payload: GeneratePayload,
+) -> tuple[
+    dict[tuple[str, date], int],
+    list[dict],
+    dict[str, list[dict]],
+] | tuple[None, None, tuple[Response, int]]:
+    ensure_period_employee_settings(session, period_id)
+    try:
+        base_context = load_context(session, period_id)
+    except SchedulingInputError as error:
+        return None, None, (
+            jsonify(
+                {
+                    "status": "ERROR",
+                    "message": "\n".join(error.messages),
+                    "errors": error.messages,
+                }
+            ),
+            422,
+        )
+    relaxation_map, relaxation_items, relaxation_error = validate_staffing_group_relaxations(
+        base_context,
+        payload.staffing_group_relaxations,
+    )
+    if relaxation_error:
+        return None, None, generation_relaxation_error(relaxation_error)
+    context = (
+        load_context(session, period_id, staffing_group_relaxations=relaxation_map)
+        if relaxation_map
+        else base_context
+    )
+    precheck = precheck_context(context)
+    return (
+        relaxation_map,
+        relaxation_items,
+        {**precheck, "suggestions": suggestions_from_precheck(precheck["issues"])},
     )
 
 
@@ -1504,19 +1558,25 @@ def replace_part_time_patterns() -> Response | tuple[Response, int]:
 
 @api.post("/periods/<period_id>/generate")
 def generate(period_id: str) -> Response | tuple[Response, int]:
-    from shift_planner.services.precheck import precheck_period
     from shift_planner.services.solver import generate_schedule
 
+    try:
+        payload = GeneratePayload.model_validate(request.get_json(silent=True) or {})
+    except ValidationError as error:
+        return validation_error(error)
     session = get_session()
     holiday_adjustments = adjust_period_holiday_targets_to_fixed_requests(session, period_id)
     paid_leave_adjustments = adjust_period_paid_leave_targets_to_fixed_requests(
         session, period_id
     )
     session.commit()
-    try:
-        precheck = precheck_period(session, period_id)
-    except Exception:
-        precheck = {"issues": [], "warnings": [], "suggestions": []}
+    relaxation_map, relaxation_items, precheck = prepare_generation_relaxations(
+        session,
+        period_id,
+        payload,
+    )
+    if relaxation_map is None:
+        return precheck
     if precheck["issues"]:
         return (
             jsonify(
@@ -1545,7 +1605,12 @@ def generate(period_id: str) -> Response | tuple[Response, int]:
         period_id,
         time_limit_seconds=current_app.config["APP_CONFIG"].solver_time_limit_seconds,
         solver_worker_count=current_app.config["APP_CONFIG"].solver_worker_count,
+        staffing_group_relaxations=relaxation_map,
+        relaxations=relaxation_items,
+        reason="自動生成（勤務グループ一時緩和）" if relaxation_items else "自動生成",
     )
+    if relaxation_items:
+        result["staffing_group_relaxations"] = relaxation_items
     result["holiday_adjustments"] = holiday_adjustments
     result["holiday_adjustment_message"] = _format_holiday_adjustment_message(
         holiday_adjustments
@@ -1570,10 +1635,25 @@ def generate(period_id: str) -> Response | tuple[Response, int]:
 def start_generate_job(period_id: str) -> Response | tuple[Response, int]:
     from shift_planner.services.generation_jobs import start_generation_job
 
+    try:
+        payload = GeneratePayload.model_validate(request.get_json(silent=True) or {})
+    except ValidationError as error:
+        return validation_error(error)
+    session = get_session()
+    relaxation_map, relaxation_items, precheck = prepare_generation_relaxations(
+        session,
+        period_id,
+        payload,
+    )
+    if relaxation_map is None:
+        return precheck
+    session.commit()
     job = start_generation_job(
         current_app._get_current_object(),
         period_id,
         max_seconds=current_app.config["APP_CONFIG"].solver_time_limit_seconds,
+        staffing_group_relaxations=relaxation_map,
+        staffing_group_relaxation_items=relaxation_items,
     )
     status_code = 200 if job.existing else 202
     return jsonify(job.to_dict()), status_code

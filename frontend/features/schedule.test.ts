@@ -366,11 +366,15 @@ describe("daily shift counts", () => {
     const source = readFileSync("frontend/features/schedule.ts", "utf8");
 
     expect(html).toContain('id="generate-status"');
+    expect(html).toContain('id="generation-relaxation-panel"');
+    expect(html).toContain('id="generation-relaxation-submit"');
     expect(source).toContain("/generate-jobs");
     expect(source).toContain("/api/generation-jobs/");
     expect(source).toContain("progress_percent");
     expect(source).toContain("generationPerformanceText");
     expect(source).toContain("worker_count");
+    expect(source).toContain("selectedGenerationRelaxations");
+    expect(source).toContain("staffing_group_relaxations: staffingGroupRelaxations");
   });
 });
 

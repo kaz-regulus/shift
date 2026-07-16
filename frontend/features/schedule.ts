@@ -74,7 +74,7 @@ export type DailyShiftCountRow = {
   counts: Record<string, number>;
 };
 
-type AbsenceRelaxationCandidate = {
+type StaffingGroupRelaxationCandidate = {
   rule_id: string;
   target_date: string;
   group_name: string;
@@ -83,6 +83,8 @@ type AbsenceRelaxationCandidate = {
   message?: string;
   member_shifts?: string[];
 };
+
+type AbsenceRelaxationCandidate = StaffingGroupRelaxationCandidate;
 
 type StaffingGroupRelaxationSelection = {
   rule_id: string;
@@ -548,6 +550,7 @@ export class ScheduleFeature {
   private generationPollTimer: number | null = null;
   private generationJobId: string | null = null;
   private absenceRelaxationCandidates: AbsenceRelaxationCandidate[] = [];
+  private generationRelaxationCandidates: StaffingGroupRelaxationCandidate[] = [];
 
   constructor(options: ScheduleFeatureOptions) {
     this.options = options;
@@ -1370,6 +1373,55 @@ export class ScheduleFeature {
       });
   }
 
+  private renderGenerationRelaxationCandidates(
+    candidates: StaffingGroupRelaxationCandidate[]
+  ): void {
+    this.generationRelaxationCandidates = candidates;
+    const panel = byId("generation-relaxation-panel");
+    const list = byId("generation-relaxation-list");
+    const button = byId<HTMLButtonElement>("generation-relaxation-submit");
+    if (!candidates.length) {
+      panel.classList.add("hidden");
+      list.innerHTML = "";
+      button.disabled = true;
+      return;
+    }
+    panel.classList.remove("hidden");
+    button.disabled = false;
+    list.innerHTML = candidates
+      .map((candidate, index) => {
+        const shifts = candidate.member_shifts?.length
+          ? ` 対象勤務: ${candidate.member_shifts.join(" / ")}`
+          : "";
+        const label =
+          candidate.message ||
+          `${candidate.target_date}の勤務グループ「${candidate.group_name}」を${candidate.current_min_count}→${candidate.min_count}に下げる`;
+        return `<label class="flex gap-2 rounded border border-amber-200 bg-white px-3 py-2 text-sm">
+          <input type="checkbox" class="mt-1" data-generation-relaxation-index="${index}">
+          <span>${escapeHtml(label)}${escapeHtml(shifts)}</span>
+        </label>`;
+      })
+      .join("");
+  }
+
+  private selectedGenerationRelaxations(): StaffingGroupRelaxationSelection[] {
+    return [
+      ...document.querySelectorAll<HTMLInputElement>(
+        "[data-generation-relaxation-index]:checked"
+      )
+    ]
+      .map((input) => Number(input.dataset.generationRelaxationIndex))
+      .filter((index) => Number.isInteger(index) && this.generationRelaxationCandidates[index])
+      .map((index) => {
+        const candidate = this.generationRelaxationCandidates[index];
+        return {
+          rule_id: candidate.rule_id,
+          target_date: candidate.target_date,
+          min_count: candidate.min_count
+        };
+      });
+  }
+
   private formatAbsenceError(error: unknown): string {
     if (!(error instanceof ApiRequestError)) {
       return error instanceof Error ? error.message : "\u6b20\u52e4\u3092\u767b\u9332\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f\u3002";
@@ -1541,8 +1593,10 @@ export class ScheduleFeature {
 
   private setGenerateRunning(running: boolean): void {
     const button = byId<HTMLButtonElement>("generate-schedule");
+    const relaxationButton = byId<HTMLButtonElement>("generation-relaxation-submit");
     button.disabled = running;
     button.textContent = running ? "生成中..." : "自動生成";
+    relaxationButton.disabled = running || !this.generationRelaxationCandidates.length;
   }
 
   private renderGenerateStatus(job: GenerationJob): void {
@@ -1571,6 +1625,20 @@ export class ScheduleFeature {
       .filter((message): message is string => Boolean(message));
     const errors = job.errors || [];
     return [job.message, ...issueMessages, ...errors].filter(Boolean).join("\n");
+  }
+
+  private generationRelaxationMessage(job: GenerationJob): string {
+    const relaxations = job.staffing_group_relaxations || [];
+    if (!relaxations.length) return "";
+    const shown = relaxations
+      .slice(0, 3)
+      .map(
+        (item) =>
+          `${item.target_date} ${item.group_name} ${item.original_min_count}→${item.min_count}`
+      )
+      .join("、");
+    const suffix = relaxations.length > 3 ? ` ほか${relaxations.length - 3}件` : "";
+    return `勤務グループ人数を一時緩和しました: ${shown}${suffix}`;
   }
 
   private persistGenerationJob(job: GenerationJob): void {
@@ -1626,12 +1694,14 @@ export class ScheduleFeature {
       this.clearGenerationJob();
       this.setGenerateRunning(false);
       if (job.status === "succeeded" && job.version) {
-        showMessage("シフトを生成しました。");
+        const relaxationMessage = this.generationRelaxationMessage(job);
+        showMessage(relaxationMessage || "シフトを生成しました。");
         setInlineError("schedule-action-error", "");
         await this.loadPeriod(job.period_id, false, job.version.id);
         byId<HTMLSelectElement>("version-select").value = job.version.id;
         byId("generate-status").textContent =
           `生成完了 100%${this.generationPerformanceText(job)}`;
+        this.renderGenerationRelaxationCandidates([]);
         return;
       }
       setInlineError(
@@ -1650,7 +1720,9 @@ export class ScheduleFeature {
     }
   }
 
-  private async generate(): Promise<void> {
+  private async generate(
+    staffingGroupRelaxations: StaffingGroupRelaxationSelection[] = []
+  ): Promise<void> {
     setInlineError("schedule-action-error", "");
     if (!this.period) {
       showMessage("対象期間を選択してください。", "error");
@@ -1664,9 +1736,19 @@ export class ScheduleFeature {
     this.setGenerateRunning(true);
     byId("generate-status").textContent = "生成ジョブを開始しています...";
     try {
+      if (!staffingGroupRelaxations.length) {
+        this.renderGenerationRelaxationCandidates([]);
+      }
       const job = await api<GenerationJob>(
         `/api/periods/${this.period.id}/generate-jobs`,
-        { method: "POST" }
+        {
+          method: "POST",
+          body: JSON.stringify(
+            staffingGroupRelaxations.length
+              ? { staffing_group_relaxations: staffingGroupRelaxations }
+              : {}
+          )
+        }
       );
       this.persistGenerationJob(job);
       this.renderGenerateStatus(job);
@@ -1774,6 +1856,7 @@ export class ScheduleFeature {
 
   private async diagnoseStructured(): Promise<void> {
     if (!this.period) return;
+    this.renderGenerationRelaxationCandidates([]);
     const button = byId<HTMLButtonElement>("diagnose-schedule");
     const status = byId("diagnose-status");
     const originalText = button.textContent || "生成不能を診断";
@@ -1806,6 +1889,7 @@ export class ScheduleFeature {
           excluded_reasons?: Array<{ reason: string; count: number }>;
         }>;
         recommendations?: Array<{ title?: string; message?: string }>;
+        relaxation_candidates?: StaffingGroupRelaxationCandidate[];
         checked_constraints?: Array<{
           message?: string;
           member_shifts?: string[];
@@ -1820,6 +1904,7 @@ export class ScheduleFeature {
           }>;
         }>;
       }>(`/api/periods/${this.period.id}/diagnose`, { method: "POST" });
+      this.renderGenerationRelaxationCandidates(result.relaxation_candidates || []);
 
       const diagnosticHtml = (result.diagnostic_issues || []).length
         ? `<div class="mb-3 space-y-3">${(result.diagnostic_issues || [])
@@ -1936,6 +2021,7 @@ export class ScheduleFeature {
         (Date.now() - startedAt) / 1000
       )}秒`;
     } catch (error) {
+      this.renderGenerationRelaxationCandidates([]);
       showMessage(error instanceof Error ? error.message : "診断できませんでした。", "error");
       status.textContent = "診断に失敗しました。";
     } finally {
@@ -2051,6 +2137,14 @@ export class ScheduleFeature {
     );
     byId("generate-schedule").addEventListener("click", () => void this.generate());
     byId("diagnose-schedule").addEventListener("click", () => void this.diagnoseStructured());
+    byId("generation-relaxation-submit").addEventListener("click", () => {
+      const relaxations = this.selectedGenerationRelaxations();
+      if (!relaxations.length) {
+        setInlineError("schedule-action-error", "緩和候補を選択してください。");
+        return;
+      }
+      void this.generate(relaxations);
+    });
     byId("finalize-version").addEventListener("click", () => {
       if (!this.version) return;
       void api(`/api/versions/${this.version.id}/finalize`, { method: "POST" })

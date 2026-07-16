@@ -214,12 +214,33 @@ def _group_relaxation_diagnostic(
     *,
     started: float,
     limit_seconds: float,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, list[dict[str, Any]]]:
     if not context.staffing_groups or _remaining_seconds(started, limit_seconds) <= 3:
-        return [], [], False
+        return [], [], False, []
 
     no_group_context = replace(context, staffing_groups=[])
     if _run_probe(no_group_context, started=started, limit_seconds=limit_seconds, seconds=10):
+        relaxation_candidates, candidate_timed_out = _single_group_relaxation_candidates(
+            context,
+            started=started,
+            limit_seconds=limit_seconds,
+        )
+        if relaxation_candidates:
+            issue = {
+                "code": "STAFFING_GROUP_SINGLE_RELAXATION_VERIFIED",
+                "severity": "ERROR",
+                "confidence": "HIGH",
+                "category": "強い候補",
+                "title": "勤務グループ人数を1日だけ下げると生成できる可能性があります",
+                "message": relaxation_candidates[0]["message"],
+            }
+            return [issue], [
+                {
+                    "code": "LOWER_ONE_STAFFING_GROUP_MINIMUM",
+                    "title": "候補の勤務グループ人数を一時緩和する",
+                    "message": "候補を選択して再生成すると、勤務グループ設定を変更せず一時緩和で生成できます。",
+                }
+            ], candidate_timed_out, relaxation_candidates
         return [
             {
                 "code": "STAFFING_GROUP_CONFLICT",
@@ -241,10 +262,10 @@ def _group_relaxation_diagnostic(
                     "または該当日の希望休・禁止設定を見直してください。"
                 ),
             }
-        ], False
+        ], False, []
 
     if _remaining_seconds(started, limit_seconds) <= 3:
-        return [], [], True
+        return [], [], True, []
 
     relaxed_groups = [
         replace(group, min_count=max(0, group.min_count - 1))
@@ -270,9 +291,51 @@ def _group_relaxation_diagnostic(
                 "title": "勤務グループ下限を1名下げる",
                 "message": "まず勤務グループ人数の下限を1名下げて再生成してください。",
             }
-        ], False
+        ], False, []
 
-    return [], [], _remaining_seconds(started, limit_seconds) <= 1
+    return [], [], _remaining_seconds(started, limit_seconds) <= 1, []
+
+
+def _single_group_relaxation_candidates(
+    context: Any,
+    *,
+    started: float,
+    limit_seconds: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    candidates: list[dict[str, Any]] = []
+    candidate_groups = [group for group in context.staffing_groups if group.min_count > 0]
+    candidate_groups.sort(key=lambda group: (-group.min_count, group.target_date, group.name, group.rule_id))
+    for group in candidate_groups:
+        if len(candidates) >= 3 or _remaining_seconds(started, limit_seconds) <= 1:
+            break
+        proposed_min = max(0, group.min_count - 1)
+        relaxed_groups = [
+            replace(item, min_count=proposed_min)
+            if item.rule_id == group.rule_id and item.target_date == group.target_date
+            else item
+            for item in context.staffing_groups
+        ]
+        relaxed_context = replace(context, staffing_groups=relaxed_groups)
+        if not _run_probe(relaxed_context, started=started, limit_seconds=limit_seconds, seconds=4):
+            continue
+        member_symbols = [
+            _safe_symbol(context, shift_id) for shift_id in group.member_shift_type_ids
+        ]
+        candidates.append(
+            {
+                "rule_id": group.rule_id,
+                "group_name": group.name,
+                "target_date": group.target_date.isoformat(),
+                "current_min_count": group.min_count,
+                "min_count": proposed_min,
+                "member_shifts": member_symbols,
+                "message": (
+                    f"{group.target_date.isoformat()}の勤務グループ「{group.name}」は"
+                    f"{group.min_count}→{proposed_min}に下げると生成できる可能性があります。"
+                ),
+            }
+        )
+    return candidates, _remaining_seconds(started, limit_seconds) <= 1
 
 
 def _precheck_diagnostic_issues(precheck_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -384,6 +447,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
                 for message in error.messages
             ],
             "recommendations": [],
+            "relaxation_candidates": [],
             "checked_constraints": [],
             "timed_out": False,
         }
@@ -409,12 +473,18 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
                 *structural_issues,
             ],
             "recommendations": [*recommendations, *structural_recommendations],
+            "relaxation_candidates": [],
             "checked_constraints": checked_constraints,
             "timed_out": False,
             "message": "事前検証で生成不能の原因候補を検出しました。",
         }
 
-    relaxation_issues, relaxation_recommendations, probe_timed_out = (
+    (
+        relaxation_issues,
+        relaxation_recommendations,
+        probe_timed_out,
+        relaxation_candidates,
+    ) = (
         _group_relaxation_diagnostic(
             context,
             started=started,
@@ -431,6 +501,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
             "warnings": precheck["warnings"],
             "diagnostic_issues": diagnostic_issues,
             "recommendations": recommendations,
+            "relaxation_candidates": relaxation_candidates,
             "checked_constraints": checked_constraints,
             "timed_out": probe_timed_out,
             "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -535,6 +606,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
         "warnings": precheck["warnings"],
         "diagnostic_issues": [],
         "recommendations": recommendations,
+        "relaxation_candidates": relaxation_candidates,
         "checked_constraints": checked_constraints,
         "timed_out": timed_out,
         "elapsed_seconds": round(time.monotonic() - started, 3),

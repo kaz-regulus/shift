@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 from flask import current_app
 
 from shift_planner.services.backup import create_backup_zip, inspect_backup, restore_backup_zip
+from shift_planner.services.file_ops import FileBusyError, safe_copy2, safe_replace, safe_unlink
 
 
 DATA_DIR_NAME = "ShiftPlannerData"
@@ -50,7 +50,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    safe_replace(temporary, path)
 
 
 def _read_local_state() -> dict[str, Any]:
@@ -66,6 +66,14 @@ def _write_local_state(payload: dict[str, Any]) -> None:
     }
     normalized = {key: payload.get(key) for key in allowed_keys if key in payload}
     _write_json(_state_path(), normalized)
+
+
+def _remember_last_error(error: Exception) -> None:
+    try:
+        state = _read_local_state()
+        _write_local_state({**state, "last_error": str(error)})
+    except Exception:
+        pass
 
 
 def _remote_snapshot_id(current_path: Path) -> str | None:
@@ -179,8 +187,7 @@ def pull_workspace() -> dict[str, Any]:
             "message": "NASから読み込みました。画面を再読み込みします。",
         }
     except Exception as error:
-        state = _read_local_state()
-        _write_local_state({**state, "last_error": str(error)})
+        _remember_last_error(error)
         return {"success": False, "error": str(error)}
 
 
@@ -208,17 +215,20 @@ def push_workspace(
         root.mkdir(parents=True, exist_ok=True)
         if current_path.exists():
             history_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(current_path, history_dir / _history_name())
+            safe_copy2(current_path, history_dir / _history_name())
 
         with tempfile.NamedTemporaryFile(
             dir=root, prefix=".current-", suffix=".tmp", delete=False
         ) as temporary:
             temporary_path = Path(temporary.name)
         try:
-            shutil.copy2(backup, temporary_path)
-            temporary_path.replace(current_path)
+            safe_copy2(backup, temporary_path)
+            safe_replace(temporary_path, current_path)
         finally:
-            temporary_path.unlink(missing_ok=True)
+            try:
+                safe_unlink(temporary_path, missing_ok=True)
+            except FileBusyError:
+                pass
 
         snapshot_id = _snapshot_id(current_path)
         pushed_at = datetime.now().isoformat()
@@ -238,9 +248,12 @@ def push_workspace(
             "message": "NASへ保存しました。",
         }
     except Exception as error:
-        state = _read_local_state()
-        _write_local_state({**state, "last_error": str(error)})
-        return {"success": False, "offline": isinstance(error, OSError), "error": str(error)}
+        _remember_last_error(error)
+        return {
+            "success": False,
+            "offline": isinstance(error, (OSError, FileBusyError)),
+            "error": str(error),
+        }
 
 
 def release_workspace() -> dict[str, Any]:
@@ -257,8 +270,11 @@ def force_unlock() -> dict[str, Any]:
         lock_path = root / LOCK_NAME
         if lock_path.exists():
             history_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(lock_path, history_dir / f"old-edit-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.lock")
-            lock_path.unlink()
+            safe_copy2(
+                lock_path,
+                history_dir / f"old-edit-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.lock",
+            )
+            safe_unlink(lock_path)
         return {
             **sync_status(),
             "success": True,
@@ -282,8 +298,8 @@ def resolve_conflict(choice: str, conflict_dir: Path) -> dict[str, Any]:
         root, current_path, _ = _sync_paths()
         root.mkdir(parents=True, exist_ok=True)
         temporary = root / ".current-conflict.tmp"
-        shutil.copy2(selected, temporary)
-        temporary.replace(current_path)
+        safe_copy2(selected, temporary)
+        safe_replace(temporary, current_path)
     return {
         "success": True,
         "selected": choice,

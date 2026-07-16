@@ -288,6 +288,12 @@ class StaffingGroupRelaxationPayload(ApiModel):
     min_count: int = Field(ge=0, le=99)
 
 
+class GeneratePayload(ApiModel):
+    staffing_group_relaxations: list[StaffingGroupRelaxationPayload] = Field(
+        default_factory=list
+    )
+
+
 class AbsencePayload(ApiModel):
     employee_id: str
     target_date: date | None = None

@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from flask import current_app
 
 from shift_planner import APP_VERSION
+from shift_planner.services.file_ops import safe_replace, safe_rmtree
 
 
 def _canonical_manifest_payload(manifest: dict[str, Any]) -> bytes:
@@ -87,14 +88,14 @@ def stage_update() -> dict[str, Any]:
         return {"success": False, "error": "更新パッケージのチェックサムが一致しません"}
     target = config.data_dir / "updates" / version
     temporary = target.with_name(f".{target.name}.tmp")
-    shutil.rmtree(temporary, ignore_errors=True)
+    safe_rmtree(temporary, ignore_missing=True)
     temporary.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(package_path) as archive:
         _safe_extract_update(archive, temporary)
     if not (temporary / "ShiftPlanner.exe").is_file():
         raise ValueError("更新パッケージ直下にShiftPlanner.exeがありません")
-    shutil.rmtree(target, ignore_errors=True)
-    temporary.replace(target)
+    safe_rmtree(target, ignore_missing=True)
+    safe_replace(temporary, target)
     return {
         "success": True,
         "update_available": True,
@@ -132,20 +133,33 @@ def schedule_staged_update(staged_path: Path) -> dict[str, Any]:
 $ErrorActionPreference = "Stop"
 $backup = "$Target.previous"
 $temporary = "$Target.updating"
+function Invoke-WithRetry([scriptblock]$Action) {
+  $lastError = $null
+  for ($i = 0; $i -lt 6; $i++) {
+    try {
+      & $Action
+      return
+    } catch {
+      $lastError = $_
+      Start-Sleep -Milliseconds (200 * ($i + 1))
+    }
+  }
+  throw $lastError
+}
 try {
   Wait-Process -Id $ParentPid -ErrorAction SilentlyContinue
-  if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
-  New-Item -ItemType Directory -Path $temporary | Out-Null
-  Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $temporary -Recurse -Force
-  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
-  if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $backup }
-  Move-Item -LiteralPath $temporary -Destination $Target
+  if (Test-Path -LiteralPath $temporary) { Invoke-WithRetry { Remove-Item -LiteralPath $temporary -Recurse -Force } }
+  Invoke-WithRetry { New-Item -ItemType Directory -Path $temporary | Out-Null }
+  Invoke-WithRetry { Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $temporary -Recurse -Force }
+  if (Test-Path -LiteralPath $backup) { Invoke-WithRetry { Remove-Item -LiteralPath $backup -Recurse -Force } }
+  if (Test-Path -LiteralPath $Target) { Invoke-WithRetry { Move-Item -LiteralPath $Target -Destination $backup } }
+  Invoke-WithRetry { Move-Item -LiteralPath $temporary -Destination $Target }
   Start-Process -FilePath (Join-Path $Target $ExecutableName) -WindowStyle Hidden
   "Update applied: $(Get-Date -Format o)" | Set-Content -LiteralPath $LogPath -Encoding UTF8
 } catch {
   $_ | Out-String | Set-Content -LiteralPath $LogPath -Encoding UTF8
   if (-not (Test-Path -LiteralPath $Target) -and (Test-Path -LiteralPath $backup)) {
-    Move-Item -LiteralPath $backup -Destination $Target
+    Invoke-WithRetry { Move-Item -LiteralPath $backup -Destination $Target }
   }
   exit 1
 }

@@ -203,6 +203,140 @@ def test_diagnose_reports_staffing_group_candidate_shortage(app, client, simple_
         assert unchanged.min_count == 99
 
 
+def test_generate_accepts_single_day_staffing_group_relaxation(
+    app, client, simple_period: str, monkeypatch
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from shift_planner.db import get_session
+    from shift_planner.domain import RuleScope, SolverStatus
+    from shift_planner.models import (
+        ShiftType,
+        StaffingGroupRule,
+        StaffingGroupRuleMember,
+    )
+
+    with app.app_context():
+        session = get_session()
+        shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert shift is not None
+        group = StaffingGroupRule(
+            name="通常生成緩和グループ",
+            scope=RuleScope.WEEKDAY,
+            weekday=3,
+            min_count=2,
+            active=True,
+        )
+        group.members = [StaffingGroupRuleMember(shift_type_id=shift.id)]
+        session.add(group)
+        session.commit()
+        group_id = group.id
+
+    captured: dict[str, object] = {}
+
+    def fake_generate_schedule(period_id: str, **kwargs):
+        captured["period_id"] = period_id
+        captured["staffing_group_relaxations"] = kwargs.get("staffing_group_relaxations")
+        captured["relaxations"] = kwargs.get("relaxations")
+        return {
+            "status": SolverStatus.SUCCESS.value,
+            "version": {"id": "generated-version"},
+            "message": "生成しました",
+        }
+
+    monkeypatch.setattr(
+        "shift_planner.services.solver.generate_schedule",
+        fake_generate_schedule,
+    )
+
+    response = client.post(
+        f"/api/periods/{simple_period}/generate",
+        json={
+            "staffing_group_relaxations": [
+                {
+                    "rule_id": group_id,
+                    "target_date": "2026-07-16",
+                    "min_count": 1,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 201
+    payload = response.get_json()
+    assert payload["staffing_group_relaxations"] == [
+        {
+            "type": "staffing_group_relaxation",
+            "rule_id": group_id,
+            "group_name": "通常生成緩和グループ",
+            "target_date": "2026-07-16",
+            "original_min_count": 2,
+            "min_count": 1,
+            "member_shifts": [shift.symbol],
+        }
+    ]
+    assert captured["staffing_group_relaxations"] == {
+        (group_id, date(2026, 7, 16)): 1
+    }
+    assert captured["relaxations"] == payload["staffing_group_relaxations"]
+
+    with app.app_context():
+        session = get_session()
+        unchanged = session.get(StaffingGroupRule, group_id)
+        assert unchanged is not None
+        assert unchanged.min_count == 2
+
+
+def test_generate_rejects_invalid_staffing_group_relaxation(
+    app, client, simple_period: str
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from shift_planner.db import get_session
+    from shift_planner.domain import RuleScope
+    from shift_planner.models import (
+        ShiftType,
+        StaffingGroupRule,
+        StaffingGroupRuleMember,
+    )
+
+    with app.app_context():
+        session = get_session()
+        shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert shift is not None
+        group = StaffingGroupRule(
+            name="不正緩和グループ",
+            scope=RuleScope.DATE,
+            target_date=date(2026, 7, 16),
+            min_count=2,
+            active=True,
+        )
+        group.members = [StaffingGroupRuleMember(shift_type_id=shift.id)]
+        session.add(group)
+        session.commit()
+        group_id = group.id
+
+    response = client.post(
+        f"/api/periods/{simple_period}/generate",
+        json={
+            "staffing_group_relaxations": [
+                {
+                    "rule_id": group_id,
+                    "target_date": "2026-07-16",
+                    "min_count": 2,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "勤務グループ緩和は現在の下限人数より小さい値にしてください。"
+
+
 def test_delete_period_aborts_when_backup_fails(
     client, simple_period: str, monkeypatch
 ) -> None:
@@ -1424,7 +1558,7 @@ def test_record_absence_releases_night_successor_days(
         fixed_assignments=None,
         preferred_assignments=None,
         request_overrides=None,
-        reason="逕滓・",
+        reason="生成",
         **kwargs,
     ):
         del kwargs, reason
@@ -2105,13 +2239,15 @@ def test_health_and_page(client) -> None:
     assert 'id="master-import-button"' not in page_text
     assert 'id="master-file"' not in page_text
     assert 'id="request-template-link"' in page_text
-    assert 'id="request-import-button"' not in page_text
-    assert 'id="request-file"' not in page_text
+    assert 'id="request-import-form"' in page_text
+    assert 'id="request-import-button"' in page_text
+    assert 'id="request-file"' in page_text
+    assert 'id="request-import-error"' in page_text
     assert 'id="restore-initial-settings"' not in page_text
     assert 'id="initial-settings-path"' not in page_text
     assert 'id="initial-settings-state"' not in page_text
     assert "テンプレート取得" in page_text
-    assert "Excel入力" not in page_text
+    assert "Excel入力" in page_text
     assert "希望取込" not in page_text
     assert "マスターExcel<input" not in page_text
     assert "希望Excel<input" not in page_text
@@ -2636,7 +2772,7 @@ def test_extra_early_max_zero_is_normalized_to_one(app) -> None:
         session = get_session()
         employee = Employee(
             code="E_EXTRA_DEFAULT",
-            name="繝舌う繝域里螳壽､懆ｨｼ",
+            name="バイト早出最大検証",
             employment_type=EmploymentType.FULL_TIME,
             primary_floor=Floor.FLOOR_3,
             night_min=0,

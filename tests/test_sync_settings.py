@@ -182,6 +182,8 @@ def test_sync_pull_restores_employee_night_settings(
     employee.night_min = 1
     employee.night_target = 2
     employee.night_max = 3
+    employee.can_auto_half_day = False
+    employee.default_paid_leave_target_units = 4
     session.commit()
     assert client.post("/api/sync/push", json={"force": False}).status_code == 200
 
@@ -192,6 +194,8 @@ def test_sync_pull_restores_employee_night_settings(
     employee.night_min = 0
     employee.night_target = 0
     employee.night_max = 0
+    employee.can_auto_half_day = True
+    employee.default_paid_leave_target_units = 0
     session.commit()
 
     response = client.post("/api/sync/pull")
@@ -204,6 +208,8 @@ def test_sync_pull_restores_employee_night_settings(
     assert restored.night_min == 1
     assert restored.night_target == 2
     assert restored.night_max == 3
+    assert restored.can_auto_half_day is False
+    assert restored.default_paid_leave_target_units == 4
 
 
 def test_sync_pull_restores_shift_type_active_state(

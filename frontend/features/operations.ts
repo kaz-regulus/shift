@@ -29,10 +29,57 @@ type SyncStatus = {
   local_database_path: string | null;
 };
 
+type SyncOperationResult = Partial<SyncStatus> & {
+  message?: string;
+  snapshot_id?: string;
+  pushed_at?: string;
+  pulled_at?: string;
+  remote_changed?: boolean;
+};
+
 function reloadAfterSyncPull(): void {
   const url = new URL(window.location.href);
   url.searchParams.set("_syncReload", String(Date.now()));
   window.location.replace(url.toString());
+}
+
+function saveInstruction(label: string): string {
+  switch (label) {
+    case "職員":
+      return "職員タブの「まとめて保存」";
+    case "勤務区分":
+      return "勤務区分タブの「まとめて保存」";
+    case "勤務グループ人数":
+      return "必要人数タブの保存ボタン";
+    case "勤務希望":
+      return "シフト作成タブの勤務希望保存";
+    case "生成後勤務表":
+      return "シフト作成タブの「新版として保存」";
+    default:
+      return `${label}の保存ボタン`;
+  }
+}
+
+function formatUnsavedSyncMessage(labels: string[]): string {
+  const instructions = labels.map(saveInstruction);
+  return `未保存の変更があります: ${labels.join("、")}。${instructions.join("、")}を押してからNASへ保存してください。`;
+}
+
+function shortSnapshot(snapshotId: string | null | undefined): string | null {
+  return snapshotId ? snapshotId.slice(0, 12) : null;
+}
+
+function formatSyncOperationMessage(
+  result: SyncOperationResult,
+  fallback: string
+): string {
+  const details: string[] = [];
+  const timestamp = result.pushed_at || result.pulled_at;
+  if (timestamp) details.push(new Date(timestamp).toLocaleString());
+  const snapshot = shortSnapshot(result.snapshot_id || result.remote_snapshot_id);
+  if (snapshot) details.push(`スナップショット ${snapshot}`);
+  if (result.local_database_path) details.push(`ローカルDB ${result.local_database_path}`);
+  return details.length > 0 ? `${result.message || fallback} (${details.join(" / ")})` : result.message || fallback;
 }
 
 export class OperationsFeature {
@@ -307,9 +354,9 @@ export class OperationsFeature {
       const button = byId<HTMLButtonElement>("sync-pull");
       button.disabled = true;
       button.textContent = "取得中...";
-      void api<{ message?: string }>("/api/sync/pull", { method: "POST" })
+      void api<SyncOperationResult>("/api/sync/pull", { method: "POST" })
         .then((result) => {
-          showMessage(result.message || "NAS版を取得しました。");
+          showMessage(formatSyncOperationMessage(result, "NAS版を取得しました。"));
           reloadAfterSyncPull();
         })
         .catch((error) => {
@@ -325,17 +372,14 @@ export class OperationsFeature {
     byId("sync-push").addEventListener("click", () => {
       const unsavedLabels = dirtyDraftLabels();
       if (unsavedLabels.length > 0) {
-        showMessage(
-          `未保存の変更があります: ${unsavedLabels.join("、")}。先に各タブの保存ボタンで保存してからNASへ保存してください。`,
-          "error"
-        );
+        showMessage(formatUnsavedSyncMessage(unsavedLabels), "error");
         return;
       }
       const button = byId<HTMLButtonElement>("sync-push");
       button.disabled = true;
       button.textContent = "保存中...";
       const push = (force: boolean) =>
-        api<{ message?: string; remote_changed?: boolean }>("/api/sync/push", {
+        api<SyncOperationResult>("/api/sync/push", {
           method: "POST",
           body: JSON.stringify({ force })
         });
@@ -352,10 +396,13 @@ export class OperationsFeature {
           ) {
             return push(true);
           }
+          if (maybeRemoteChanged) {
+            throw new Error("NASへ保存していません。");
+          }
           throw error;
         })
         .then(async (result) => {
-          showMessage(result.message || "NASへ保存しました。");
+          showMessage(formatSyncOperationMessage(result, "NASへ保存しました。"));
           await this.renderSyncStatus();
         })
         .catch((error) =>

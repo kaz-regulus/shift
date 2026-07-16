@@ -162,6 +162,14 @@ export type GenerationJob = {
   errors?: string[];
   warnings?: Array<{ severity: string; message: string }>;
   precheck_issues?: Array<{ message?: string }>;
+  staffing_group_relaxations?: Array<{
+    rule_id: string;
+    group_name: string;
+    target_date: string;
+    original_min_count: number;
+    min_count: number;
+    member_shifts?: string[];
+  }>;
   existing?: boolean;
   performance?: {
     model_build_seconds?: number;

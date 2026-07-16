@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import sqlite3
 import tempfile
 import zipfile
@@ -13,6 +12,7 @@ from typing import Any
 from flask import current_app
 
 from shift_planner.db import dispose_database, initialize_database
+from shift_planner.services.file_ops import FileBusyError, safe_copy2, safe_replace, safe_unlink
 
 BACKUP_FORMAT_VERSION = 1
 
@@ -86,9 +86,9 @@ def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
             target_dir = config.nas_root / "ShiftPlannerBackups"
             target_dir.mkdir(parents=True, exist_ok=True)
             temporary_target = target_dir / f".{output.name}.tmp"
-            shutil.copy2(output, temporary_target)
-            temporary_target.replace(target_dir / output.name)
-        except OSError:
+            safe_copy2(output, temporary_target)
+            safe_replace(temporary_target, target_dir / output.name)
+        except (OSError, FileBusyError):
             # Local backup remains valid. The UI surfaces external copy failures during sync.
             pass
     return output
@@ -129,10 +129,10 @@ def restore_backup_zip(path: Path) -> dict[str, Any]:
         safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
         dispose_database()
         for target in _database_sidecar_paths(config.database_path):
-            target.unlink(missing_ok=True)
+            safe_unlink(target, missing_ok=True)
         temporary_target = config.database_path.with_name(f".{config.database_path.name}.restore.tmp")
-        shutil.copy2(restored_path, temporary_target)
-        temporary_target.replace(config.database_path)
+        safe_copy2(restored_path, temporary_target)
+        safe_replace(temporary_target, config.database_path)
         restored_sha256 = _sha256(config.database_path)
         if restored_sha256 != manifest.get("database_sha256"):
             raise RuntimeError("復元したDBのチェックサムがバックアップと一致しません")
@@ -172,4 +172,7 @@ def prune_backups() -> None:
             keep.add(path)
     for path in backups:
         if path not in keep:
-            path.unlink(missing_ok=True)
+            try:
+                safe_unlink(path, missing_ok=True)
+            except FileBusyError:
+                continue

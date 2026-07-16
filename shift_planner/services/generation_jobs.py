@@ -14,8 +14,10 @@ from shift_planner.services.auto_sync import schedule_auto_sync
 from shift_planner.services.precheck import (
     adjust_period_holiday_targets_to_fixed_requests,
     adjust_period_paid_leave_targets_to_fixed_requests,
-    precheck_period,
+    precheck_context,
+    suggestions_from_precheck,
 )
+from shift_planner.services.scheduling_context import load_context
 from shift_planner.services.solver import generate_schedule
 
 
@@ -47,6 +49,8 @@ class GenerationJob:
     result: dict[str, Any] | None = None
     errors: list[str] = field(default_factory=list)
     existing: bool = False
+    staffing_group_relaxations: dict[tuple[str, Any], int] = field(default_factory=dict)
+    staffing_group_relaxation_items: list[dict[str, Any]] = field(default_factory=list)
 
     def current_progress(self) -> int:
         if self.status == "succeeded":
@@ -210,7 +214,16 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
             if holiday_adjustments or paid_leave_adjustments:
                 _mark_local_changes()
                 schedule_auto_sync(app, reason="generation-adjustments")
-            precheck = precheck_period(session, job.period_id)
+            context = load_context(
+                session,
+                job.period_id,
+                staffing_group_relaxations=job.staffing_group_relaxations,
+            )
+            precheck_result = precheck_context(context)
+            precheck = {
+                **precheck_result,
+                "suggestions": suggestions_from_precheck(precheck_result["issues"]),
+            }
             if precheck["issues"]:
                 _finish_failed(
                     job,
@@ -239,7 +252,16 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                 time_limit_seconds=job.max_seconds,
                 solver_worker_count=app.config["APP_CONFIG"].solver_worker_count,
                 progress_callback=progress_callback,
+                staffing_group_relaxations=job.staffing_group_relaxations,
+                relaxations=job.staffing_group_relaxation_items,
+                reason=(
+                    "自動生成（勤務グループ一時緩和）"
+                    if job.staffing_group_relaxation_items
+                    else "自動生成"
+                ),
             )
+            if job.staffing_group_relaxation_items:
+                result["staffing_group_relaxations"] = job.staffing_group_relaxation_items
             result["holiday_adjustments"] = holiday_adjustments
             result["holiday_adjustment_message"] = _format_holiday_adjustment_message(
                 holiday_adjustments
@@ -273,13 +295,26 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
             )
 
 
-def start_generation_job(app: Flask, period_id: str, *, max_seconds: int) -> GenerationJob:
+def start_generation_job(
+    app: Flask,
+    period_id: str,
+    *,
+    max_seconds: int,
+    staffing_group_relaxations: dict[tuple[str, Any], int] | None = None,
+    staffing_group_relaxation_items: list[dict[str, Any]] | None = None,
+) -> GenerationJob:
     with _jobs_lock:
         for job in _jobs.values():
             if job.period_id == period_id and job.status in RUNNING_STATUSES:
                 job.existing = True
                 return job
-        job = GenerationJob(id=str(uuid4()), period_id=period_id, max_seconds=max_seconds)
+        job = GenerationJob(
+            id=str(uuid4()),
+            period_id=period_id,
+            max_seconds=max_seconds,
+            staffing_group_relaxations=staffing_group_relaxations or {},
+            staffing_group_relaxation_items=staffing_group_relaxation_items or [],
+        )
         _jobs[job.id] = job
     thread = threading.Thread(
         target=_run_generation_job,
