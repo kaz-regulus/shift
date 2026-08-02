@@ -8,8 +8,8 @@ from uuid import uuid4
 
 from flask import Flask
 
-from shift_planner.domain import SolverStatus
 from shift_planner.db import get_session
+from shift_planner.domain import SolverStatus
 from shift_planner.services.auto_sync import schedule_auto_sync
 from shift_planner.services.precheck import (
     adjust_period_holiday_targets_to_fixed_requests,
@@ -20,8 +20,8 @@ from shift_planner.services.precheck import (
 from shift_planner.services.scheduling_context import load_context
 from shift_planner.services.solver import generate_schedule
 
-
 RUNNING_STATUSES = {"queued", "running"}
+MAX_RETAINED_COMPLETED_JOBS = 50
 PHASE_PROGRESS: dict[int, tuple[int, int]] = {
     1: (5, 20),
     2: (20, 35),
@@ -94,6 +94,16 @@ _jobs: dict[str, GenerationJob] = {}
 _jobs_lock = threading.Lock()
 
 
+def _prune_completed_jobs_locked() -> None:
+    completed = sorted(
+        (job for job in _jobs.values() if job.status not in RUNNING_STATUSES),
+        key=lambda job: job.updated_at,
+        reverse=True,
+    )
+    for stale_job in completed[MAX_RETAINED_COMPLETED_JOBS:]:
+        _jobs.pop(stale_job.id, None)
+
+
 def _set_stage(
     job: GenerationJob,
     *,
@@ -125,6 +135,7 @@ def _finish_success(job: GenerationJob, result: dict[str, Any]) -> None:
         job.result = result
         job.errors = []
         job.updated_at = time.monotonic()
+        _prune_completed_jobs_locked()
 
 
 def _finish_failed(job: GenerationJob, result: dict[str, Any]) -> None:
@@ -140,6 +151,7 @@ def _finish_failed(job: GenerationJob, result: dict[str, Any]) -> None:
         errors = result.get("errors")
         job.errors = [str(item) for item in errors] if isinstance(errors, list) else []
         job.updated_at = time.monotonic()
+        _prune_completed_jobs_locked()
 
 
 def _format_holiday_adjustment_message(adjustments: list[dict[str, Any]]) -> str:
@@ -234,6 +246,8 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                         ),
                         "precheck_issues": precheck["issues"],
                         "warnings": precheck["warnings"],
+                        "constraint_issues": precheck["constraint_issues"],
+                        "ban_overrides": precheck["ban_overrides"],
                         "suggestions": precheck["suggestions"],
                         "holiday_adjustments": holiday_adjustments,
                         "holiday_adjustment_message": _format_holiday_adjustment_message(
@@ -271,6 +285,11 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                 paid_leave_adjustments
             )
             result["warnings"] = [*precheck["warnings"], *result.get("warnings", [])]
+            result["ban_overrides"] = precheck["ban_overrides"]
+            result["constraint_issues"] = [
+                *precheck["constraint_issues"],
+                *result.get("constraint_issues", []),
+            ]
             if result.get("version"):
                 _mark_local_changes()
                 schedule_auto_sync(app, reason="generation-job")
@@ -289,8 +308,8 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                 job,
                 {
                     "status": SolverStatus.ERROR.value,
-                    "message": f"生成ジョブでエラーが発生しました: {type(error).__name__}: {error}",
-                    "errors": [str(error)],
+                    "message": "生成ジョブでエラーが発生しました。",
+                    "errors": [f"{type(error).__name__}: {error}"],
                 },
             )
 

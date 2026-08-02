@@ -45,7 +45,7 @@ export type ExcelGridOptions = {
   rows: GridRow[];
   columns: GridColumn[];
   values: Record<string, GridCell>;
-  topRowsHtml?: string;
+  topRowsHtml?: string | (() => string);
   editable?: boolean;
   startEditOnCellClick?: boolean;
   rangeSelectionMode?: boolean;
@@ -314,6 +314,10 @@ export class ExcelGrid {
   private render(): void {
     const values = this.store.value;
     const selection = this.selection();
+    const topRowsHtml =
+      typeof this.options.topRowsHtml === "function"
+        ? this.options.topRowsHtml()
+        : this.options.topRowsHtml || "";
     this.options.container.innerHTML = `<table class="excel-grid" role="grid" aria-label="勤務グリッド">
       <thead><tr><th class="excel-grid-corner">職員</th>${this.options.columns
         .map(
@@ -321,7 +325,7 @@ export class ExcelGrid {
             `<th class="${escapeHtml(column.className || "")}" data-grid-column="${columnIndex}">${escapeHtml(column.label)}</th>`
         )
         .join("")}</tr></thead>
-      <tbody>${this.options.topRowsHtml || ""}${this.options.rows
+      <tbody>${topRowsHtml}${this.options.rows
         .map(
           (row, rowIndex) => `<tr>
             <th><span>${escapeHtml(row.label)}</span>${row.meta ? `<small>${escapeHtml(row.meta)}</small>` : ""}</th>

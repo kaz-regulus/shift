@@ -5,7 +5,11 @@ from types import SimpleNamespace
 
 from shift_planner.domain import EmploymentType, Floor, ShiftCategory
 from shift_planner.models import Employee, ShiftType
-from shift_planner.services.restrictions import is_shift_allowed
+from shift_planner.services.restrictions import (
+    is_shift_allowed,
+    shift_ban_reasons,
+    shift_restriction_reasons,
+)
 from shift_planner.services.request_day_shifts import FULL_TIME_REQUEST_DAY_CODE
 
 
@@ -119,3 +123,45 @@ def test_full_time_request_day_shift_rejects_part_time_employee() -> None:
 
     assert is_shift_allowed(_context(), full_time_employee, date(2026, 7, 1), shift)
     assert not is_shift_allowed(_context(), part_time_employee, date(2026, 7, 1), shift)
+
+
+def test_weekday_category_ban_has_specific_japanese_reason() -> None:
+    employee = _employee()
+    employee.can_work_night = True
+    shift = _shift("4_NIGHT", ShiftCategory.NIGHT, counts_as_work_day=True)
+    shift.symbol = "4夜"
+    context = _context()
+    context.weekday_category_bans = {
+        (employee.id, 1, 1, ShiftCategory.NIGHT),
+    }
+    target_date = date(2026, 9, 1)
+
+    reasons = shift_ban_reasons(context, employee.id, target_date, shift)
+
+    assert [item.reason for item in reasons] == ["第1火曜の夜勤禁止"]
+    assert not is_shift_allowed(context, employee, target_date, shift, request_mode=True)
+    assert is_shift_allowed(
+        context,
+        employee,
+        target_date,
+        shift,
+        request_mode=True,
+        ignore_employee_bans=True,
+    )
+
+
+def test_request_override_does_not_ignore_night_permission() -> None:
+    employee = _employee()
+    shift = _shift("4_NIGHT", ShiftCategory.NIGHT, counts_as_work_day=True)
+    shift.symbol = "4夜"
+
+    reasons = shift_restriction_reasons(
+        _context(),
+        employee,
+        date(2026, 9, 1),
+        shift,
+        request_mode=True,
+        ignore_employee_bans=True,
+    )
+
+    assert any(item.code == "NIGHT_NOT_ALLOWED" for item in reasons)

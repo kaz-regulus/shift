@@ -6,6 +6,7 @@ from datetime import date
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from flask import Flask
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
@@ -512,6 +513,34 @@ def test_restore_creates_safety_backup(app: Flask, simple_period: str) -> None:
         assert restored.name == "backup-name"
         assert result["success"] is True
         assert inspect_backup(Path(result["safety_backup"]))["reason"] == "before-restore"
+
+
+def test_restore_copy_failure_keeps_current_database(
+    app: Flask, simple_period: str, monkeypatch
+) -> None:
+    del simple_period
+    from shift_planner.services import backup as backup_service
+    from shift_planner.services.file_ops import FileBusyError
+
+    with app.app_context():
+        session = get_session()
+        employee = session.query(Employee).filter_by(code="E01").one()
+        employee.name = "backup-name"
+        session.commit()
+        backup = create_backup_zip(reason="restore-failure-test", copy_external=False)
+
+        employee.name = "current-name"
+        session.commit()
+
+        def fail_copy(*_args, **_kwargs):
+            raise FileBusyError("copy blocked")
+
+        monkeypatch.setattr(backup_service, "safe_copy2", fail_copy)
+        with pytest.raises(FileBusyError, match="copy blocked"):
+            restore_backup_zip(backup)
+
+        current = get_session().query(Employee).filter_by(code="E01").one()
+        assert current.name == "current-name"
 
 
 def test_nas_push_writes_snapshot_without_edit_lock(

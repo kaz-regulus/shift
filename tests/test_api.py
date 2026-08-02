@@ -1830,6 +1830,168 @@ def test_request_replace_rejects_part_time_only_shift_for_full_time(
     assert "パート限定勤務" in response.get_json()["error"]
 
 
+def test_request_replace_reports_automatic_weekday_ban_override(
+    app, client, simple_period: str
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from shift_planner.db import get_session
+    from shift_planner.domain import RequestType, ShiftCategory
+    from shift_planner.models import Employee, EmployeeWeekdayShiftCategoryBan, ShiftType
+
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert shift is not None
+        session.add(
+            EmployeeWeekdayShiftCategoryBan(
+                employee_id=employee.id,
+                nth=1,
+                weekday=1,
+                category=ShiftCategory.DAY,
+            )
+        )
+        session.commit()
+        employee_id = employee.id
+        employee_name = employee.name
+        shift_id = shift.id
+        shift_symbol = shift.symbol
+
+    response = client.put(
+        f"/api/periods/{simple_period}/requests",
+        json=[
+            {
+                "employee_id": employee_id,
+                "target_date": date(2026, 8, 4).isoformat(),
+                "request_type": RequestType.SHIFT.value,
+                "shift_type_id": shift_id,
+            }
+        ],
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ban_overrides"] == payload["constraint_issues"]
+    assert payload["ban_overrides"][0]["message"] == (
+        f"{employee_name} 2026-08-04 {shift_symbol}: "
+        "第1火曜の日勤禁止を勤務希望により一時解除しました。"
+    )
+
+
+def test_request_replace_saves_external_night_leaders_in_same_transaction(
+    app, client, simple_period: str
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from shift_planner.db import get_session
+    from shift_planner.domain import RequestType
+    from shift_planner.models import Employee, ExternalNightLeader, ShiftRequest, ShiftType
+
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert shift is not None
+        employee_id = employee.id
+        shift_id = shift.id
+
+    response = client.put(
+        f"/api/periods/{simple_period}/requests",
+        json={
+            "requests": [
+                {
+                    "employee_id": employee_id,
+                    "target_date": date(2026, 7, 16).isoformat(),
+                    "request_type": RequestType.SHIFT.value,
+                    "shift_type_id": shift_id,
+                }
+            ],
+            "external_night_leaders": [
+                {"target_date": "2026-07-16", "name": "外部担当"}
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["updated_external_night_leaders"] == 1
+    with app.app_context():
+        session = get_session()
+        saved_request = session.scalar(
+            select(ShiftRequest).where(ShiftRequest.period_id == simple_period)
+        )
+        saved_leader = session.scalar(
+            select(ExternalNightLeader).where(
+                ExternalNightLeader.period_id == simple_period,
+                ExternalNightLeader.target_date == date(2026, 7, 16),
+            )
+        )
+        assert saved_request is not None
+        assert saved_request.shift_type_id == shift_id
+        assert saved_leader is not None
+        assert saved_leader.name == "外部担当"
+
+
+def test_request_replace_does_not_partially_save_external_night_leaders(
+    app, client, simple_period: str
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import delete, select
+
+    from shift_planner.db import get_session
+    from shift_planner.models import ExternalNightLeader
+
+    with app.app_context():
+        session = get_session()
+        session.execute(
+            delete(ExternalNightLeader).where(
+                ExternalNightLeader.period_id == simple_period
+            )
+        )
+        session.add(
+            ExternalNightLeader(
+                period_id=simple_period,
+                target_date=date(2026, 7, 16),
+                name="保存済み担当",
+            )
+        )
+        session.commit()
+
+    response = client.put(
+        f"/api/periods/{simple_period}/requests",
+        json={
+            "requests": [
+                {
+                    "employee_id": "missing-employee",
+                    "target_date": "2026-07-16",
+                    "request_type": "OFF",
+                }
+            ],
+            "external_night_leaders": [
+                {"target_date": "2026-07-16", "name": "更新予定担当"}
+            ],
+        },
+    )
+
+    assert response.status_code == 400
+    with app.app_context():
+        saved = get_session().scalars(
+            select(ExternalNightLeader).where(
+                ExternalNightLeader.period_id == simple_period
+            )
+        ).all()
+        assert [(item.target_date, item.name) for item in saved] == [
+            (date(2026, 7, 16), "保存済み担当")
+        ]
+
+
 def test_request_day_shift_types_are_seeded(client) -> None:
     shift_types = client.get("/api/bootstrap").get_json()["shift_types"]
     full_time_request_day = next(
@@ -2874,6 +3036,51 @@ def test_generation_job_unknown_id_returns_404(client) -> None:
     response = client.get("/api/generation-jobs/not-found")
 
     assert response.status_code == 404
+
+
+def test_generation_job_exception_is_not_duplicated(
+    client, simple_period: str, monkeypatch
+) -> None:
+    import time
+
+    from shift_planner.services import generation_jobs
+
+    generation_jobs.clear_generation_jobs_for_tests()
+
+    def fail_generation(*_args, **_kwargs):
+        raise RuntimeError("solver exploded")
+
+    monkeypatch.setattr(generation_jobs, "generate_schedule", fail_generation)
+    started = client.post(f"/api/periods/{simple_period}/generate-jobs")
+    assert started.status_code == 202
+    job_id = started.get_json()["job_id"]
+
+    current = {}
+    for _ in range(20):
+        current = client.get(f"/api/generation-jobs/{job_id}").get_json()
+        if current["status"] == "failed":
+            break
+        time.sleep(0.05)
+
+    assert current["status"] == "failed"
+    assert current["message"] == "生成ジョブでエラーが発生しました。"
+    assert current["errors"] == ["RuntimeError: solver exploded"]
+
+
+def test_generation_job_history_is_bounded() -> None:
+    from shift_planner.services import generation_jobs
+
+    generation_jobs.clear_generation_jobs_for_tests()
+    for index in range(generation_jobs.MAX_RETAINED_COMPLETED_JOBS + 5):
+        job = generation_jobs.GenerationJob(
+            id=f"completed-{index}",
+            period_id=f"period-{index}",
+            max_seconds=1,
+        )
+        generation_jobs._jobs[job.id] = job
+        generation_jobs._finish_success(job, {"version": {"id": job.id}})
+
+    assert len(generation_jobs._jobs) == generation_jobs.MAX_RETAINED_COMPLETED_JOBS
 
 
 def test_employee_restrictions_and_part_weekly_defaults_round_trip(client, app) -> None:

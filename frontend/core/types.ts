@@ -162,6 +162,18 @@ export type GenerationJob = {
   errors?: string[];
   warnings?: Array<{ severity: string; message: string }>;
   precheck_issues?: Array<{ message?: string }>;
+  constraint_issues?: Array<{
+    code?: string;
+    severity?: string;
+    employee_name?: string;
+    target_date?: string;
+    shift_symbol?: string;
+    restriction_type?: string;
+    reason?: string;
+    message?: string;
+    suggestion?: string;
+  }>;
+  ban_overrides?: Array<{ message?: string }>;
   staffing_group_relaxations?: Array<{
     rule_id: string;
     group_name: string;

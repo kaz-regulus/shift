@@ -1,4 +1,8 @@
 import { ApiRequestError, api } from "../core/api";
+import {
+  notifyDirtyProvidersChanged,
+  registerDirtyProvider
+} from "../core/draft";
 import { byId, datesBetween, escapeHtml, setInlineError, showMessage } from "../core/dom";
 import { confirmDiscardDrafts } from "../core/navigation";
 import { shiftDisplay, shiftTitle } from "../core/shift-display";
@@ -551,6 +555,8 @@ export class ScheduleFeature {
   private generationJobId: string | null = null;
   private absenceRelaxationCandidates: AbsenceRelaxationCandidate[] = [];
   private generationRelaxationCandidates: StaffingGroupRelaxationCandidate[] = [];
+  private externalNightLeaderDraft = new Map<string, string>();
+  private externalNightLeaderBaseline = new Map<string, string>();
 
   constructor(options: ScheduleFeatureOptions) {
     this.options = options;
@@ -558,6 +564,12 @@ export class ScheduleFeature {
 
   initialize(): void {
     this.bindActions();
+    registerDirtyProvider(
+      "schedule-external-night-leaders",
+      "勤務希望",
+      () => this.externalNightLeadersDirty(),
+      () => this.resetExternalNightLeaderDraft()
+    );
     this.renderPeriodOptions();
     this.renderShiftTools();
     this.setPeriodActionAvailability(false);
@@ -639,7 +651,57 @@ export class ScheduleFeature {
   }
 
   private externalNightLeaderTopRow(period: PeriodDetail, editable = true): string {
-    return buildExternalNightLeaderTopRow(period, editable);
+    if (!editable) return buildExternalNightLeaderTopRow(period, false);
+    return buildExternalNightLeaderTopRow(
+      {
+        start_date: period.start_date,
+        end_date: period.end_date,
+        external_night_leaders: Array.from(
+          this.externalNightLeaderDraft,
+          ([target_date, name]) => ({ target_date, name, note: null })
+        )
+      },
+      true
+    );
+  }
+
+  private externalNightLeaderEntries(values: Map<string, string>): string {
+    return JSON.stringify(
+      [...values.entries()]
+        .map(([targetDate, name]) => [targetDate, name.trim()] as const)
+        .filter(([, name]) => Boolean(name))
+        .sort(([left], [right]) => left.localeCompare(right))
+    );
+  }
+
+  private externalNightLeadersDirty(): boolean {
+    return (
+      this.externalNightLeaderEntries(this.externalNightLeaderDraft) !==
+      this.externalNightLeaderEntries(this.externalNightLeaderBaseline)
+    );
+  }
+
+  private resetExternalNightLeaderDraft(): void {
+    this.externalNightLeaderDraft = new Map(this.externalNightLeaderBaseline);
+    document
+      .querySelectorAll<HTMLInputElement>("[data-external-leader-date]")
+      .forEach((input) => {
+        input.value =
+          this.externalNightLeaderDraft.get(input.dataset.externalLeaderDate || "") || "";
+      });
+    notifyDirtyProvidersChanged();
+  }
+
+  private initializeExternalNightLeaderDraft(period: PeriodDetail | null): void {
+    const values = new Map(
+      (period?.external_night_leaders || []).map((item) => [
+        item.target_date,
+        item.name || ""
+      ])
+    );
+    this.externalNightLeaderDraft = new Map(values);
+    this.externalNightLeaderBaseline = new Map(values);
+    notifyDirtyProvidersChanged();
   }
 
   private renderPeriodOptions(): void {
@@ -706,6 +768,7 @@ export class ScheduleFeature {
     this.renderDailyShiftCountsEmpty();
     if (!periodId) {
       this.period = null;
+      this.initializeExternalNightLeaderDraft(null);
       this.options.onPeriodChanged(null);
       this.setPeriodActionAvailability(false);
       byId<HTMLSelectElement>("version-select").innerHTML =
@@ -721,6 +784,7 @@ export class ScheduleFeature {
       return;
     }
     this.period = await api<PeriodDetail>(`/api/periods/${periodId}`);
+    this.initializeExternalNightLeaderDraft(this.period);
     this.options.onPeriodChanged(this.period);
     this.setPeriodActionAvailability(true);
     byId("period-empty").hidden = true;
@@ -765,7 +829,7 @@ export class ScheduleFeature {
       rows: this.gridRows(employees),
       columns: this.gridColumns(this.period),
       values,
-      topRowsHtml: this.externalNightLeaderTopRow(this.period),
+      topRowsHtml: () => this.externalNightLeaderTopRow(this.period!),
       startEditOnCellClick: !this.requestSelectionMode,
       rangeSelectionMode: this.requestSelectionMode,
       highlightCell: (cell, employeeId, targetDate) => {
@@ -1227,29 +1291,29 @@ export class ScheduleFeature {
           note: null
         };
       });
-    const externalLeaders = Array.from(
-      document.querySelectorAll<HTMLInputElement>("[data-external-leader-date]")
-    )
-      .map((input) => ({
-        target_date: input.dataset.externalLeaderDate || "",
-        name: input.value.trim(),
+    const externalLeaders = Array.from(this.externalNightLeaderDraft)
+      .map(([target_date, name]) => ({
+        target_date,
+        name: name.trim(),
         note: null
       }))
       .filter((item) => item.target_date && item.name);
-    await api(`/api/periods/${this.period.id}/external-night-leaders`, {
-      method: "PUT",
-      body: JSON.stringify(externalLeaders)
-    });
     const requestResult = await api<{
       updated: number;
       holiday_adjustments?: unknown[];
       holiday_adjustment_message?: string;
       paid_leave_adjustments?: unknown[];
       paid_leave_adjustment_message?: string;
+      ban_overrides?: Array<{ message?: string }>;
     }>(`/api/periods/${this.period.id}/requests`, {
       method: "PUT",
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        requests: payload,
+        external_night_leaders: externalLeaders
+      })
     });
+    this.externalNightLeaderBaseline = new Map(this.externalNightLeaderDraft);
+    notifyDirtyProvidersChanged();
     const adjustmentMessages = [
       requestResult.holiday_adjustment_message,
       requestResult.paid_leave_adjustment_message
@@ -1257,8 +1321,13 @@ export class ScheduleFeature {
     const adjustmentMessage = adjustmentMessages.length
       ? `${adjustmentMessages.join(" ")} `
       : "";
+    const banOverrideMessage = (requestResult.ban_overrides || [])
+      .map((item) => item.message)
+      .filter((message): message is string => Boolean(message))
+      .join("\n");
     showMessage(
-      `勤務希望を保存しました。${adjustmentMessage}反映するには再生成してください。`
+      `勤務希望を保存しました。${adjustmentMessage}反映するには再生成してください。` +
+        (banOverrideMessage ? `\n${banOverrideMessage}` : "")
     );
     await this.loadPeriod(this.period.id, false, null);
   }
@@ -1620,11 +1689,24 @@ export class ScheduleFeature {
   }
 
   private generationJobError(job: GenerationJob): string {
+    const constraintMessages = (job.constraint_issues || [])
+      .filter((issue) => issue.severity !== "WARNING")
+      .map((issue) => issue.message)
+      .filter((message): message is string => Boolean(message));
     const issueMessages = (job.precheck_issues || [])
       .map((issue) => issue.message)
       .filter((message): message is string => Boolean(message));
     const errors = job.errors || [];
-    return [job.message, ...issueMessages, ...errors].filter(Boolean).join("\n");
+    return Array.from(
+      new Set([job.message, ...constraintMessages, ...issueMessages, ...errors].filter(Boolean))
+    ).join("\n");
+  }
+
+  private generationBanOverrideMessage(job: GenerationJob): string {
+    return (job.ban_overrides || [])
+      .map((item) => item.message)
+      .filter((message): message is string => Boolean(message))
+      .join("\n");
   }
 
   private generationRelaxationMessage(job: GenerationJob): string {
@@ -1695,7 +1777,12 @@ export class ScheduleFeature {
       this.setGenerateRunning(false);
       if (job.status === "succeeded" && job.version) {
         const relaxationMessage = this.generationRelaxationMessage(job);
-        showMessage(relaxationMessage || "シフトを生成しました。");
+        const banOverrideMessage = this.generationBanOverrideMessage(job);
+        showMessage(
+          [relaxationMessage || "シフトを生成しました。", banOverrideMessage]
+            .filter(Boolean)
+            .join("\n")
+        );
         setInlineError("schedule-action-error", "");
         await this.loadPeriod(job.period_id, false, job.version.id);
         byId<HTMLSelectElement>("version-select").value = job.version.id;
@@ -2032,6 +2119,14 @@ export class ScheduleFeature {
   }
 
   private bindActions(): void {
+    byId("request-grid").addEventListener("input", (event) => {
+      const input = event.target;
+      if (!(input instanceof HTMLInputElement)) return;
+      const targetDate = input.dataset.externalLeaderDate;
+      if (!targetDate) return;
+      this.externalNightLeaderDraft.set(targetDate, input.value);
+      notifyDirtyProvidersChanged();
+    });
     byId<HTMLFormElement>("period-form").addEventListener("submit", (event) => {
       event.preventDefault();
       void (async () => {

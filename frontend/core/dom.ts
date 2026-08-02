@@ -17,8 +17,8 @@ export function showMessage(message: string, kind: "success" | "error" = "succes
   element.textContent = message;
   element.className =
     kind === "success"
-      ? "mb-4 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
-      : "mb-4 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900";
+      ? "mb-4 whitespace-pre-line rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+      : "mb-4 whitespace-pre-line rounded-md border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900";
   element.hidden = false;
 }
 
@@ -44,4 +44,3 @@ export function datesBetween(start: string, end: string): string[] {
 }
 
 export const clone = <T>(value: T): T => structuredClone(value);
-

@@ -31,7 +31,9 @@ from shift_planner.models import (
 )
 from shift_planner.services.restrictions import (
     SYSTEM_CATEGORIES,
+    is_explicit_shift_request,
     is_shift_allowed,
+    shift_restriction_reasons,
     shift_matches_target,
 )
 from shift_planner.services.period_settings import ensure_period_employee_settings
@@ -79,6 +81,7 @@ class SolveResult:
     worker_count: int = 1
     phase: int = 1
     message: str | None = None
+    constraint_issues: list[dict[str, Any]] = field(default_factory=list)
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -103,6 +106,126 @@ def _performance_payload(
         "variable_count": result.variable_count,
         "worker_count": result.worker_count,
         "phase": result.phase,
+    }
+
+
+def _unavailable_shift_issue(
+    context: SchedulingContext,
+    employee: Employee,
+    target_date: date,
+    shift: ShiftType,
+    *,
+    code: str,
+    phase: int,
+    explicit_request: bool = False,
+) -> dict[str, Any]:
+    reasons = shift_restriction_reasons(
+        context,
+        employee,
+        target_date,
+        shift,
+        phase=phase,
+        request_mode=True,
+        ignore_employee_bans=explicit_request,
+    )
+    reason = "、".join(item.reason for item in reasons) or "他の固定条件と競合しています"
+    suggestion = " ".join(dict.fromkeys(item.suggestion for item in reasons))
+    return {
+        "code": code,
+        "severity": "ERROR",
+        "employee_id": employee.id,
+        "employee_name": employee.name,
+        "target_date": target_date.isoformat(),
+        "shift_type_id": shift.id,
+        "shift_symbol": shift.symbol,
+        "restriction_type": reasons[0].restriction_type if reasons else "固定条件",
+        "reason": reason,
+        "message": (
+            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+            f"{reason}のため配置できません。"
+        ),
+        "suggestion": suggestion or "勤務希望、固定勤務、禁止設定を確認してください。",
+    }
+
+
+def _issue_result(
+    issue: dict[str, Any],
+    *,
+    phase: int,
+    started: float,
+) -> SolveResult:
+    return SolveResult(
+        status=SolverStatus.INFEASIBLE,
+        message=str(issue["message"]),
+        constraint_issues=[issue],
+        phase=phase,
+        elapsed_seconds=time.monotonic() - started,
+    )
+
+
+def _no_assignable_shift_issue(
+    context: SchedulingContext,
+    employee: Employee,
+    target_date: date,
+    *,
+    phase: int,
+) -> dict[str, Any]:
+    request = context.requests.get((employee.id, target_date))
+    restriction_types: list[str] = []
+    for shift in context.shifts:
+        explicit_request = is_explicit_shift_request(request, shift.id)
+        for reason in shift_restriction_reasons(
+            context,
+            employee,
+            target_date,
+            shift,
+            phase=phase,
+            request_mode=explicit_request,
+            ignore_employee_bans=explicit_request,
+        ):
+            if reason.restriction_type not in restriction_types:
+                restriction_types.append(reason.restriction_type)
+    reason_text = "、".join(restriction_types[:5]) or "固定条件"
+    return {
+        "code": "NO_ASSIGNABLE_SHIFT",
+        "severity": "ERROR",
+        "employee_id": employee.id,
+        "employee_name": employee.name,
+        "target_date": target_date.isoformat(),
+        "shift_type_id": None,
+        "shift_symbol": None,
+        "restriction_type": "配置候補",
+        "reason": f"配置可能な勤務がありません（主な制約: {reason_text}）",
+        "message": (
+            f"{employee.name} {target_date.isoformat()}: 配置可能な勤務がありません。"
+            f"主な制約は{reason_text}です。"
+        ),
+        "suggestion": "勤務希望、勤務種既定、所属、権限、禁止設定を確認してください。",
+    }
+
+
+def _inactive_shift_issue(
+    employee: Employee,
+    target_date: date,
+    shift_id: str,
+    *,
+    code: str,
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "severity": "ERROR",
+        "employee_id": employee.id,
+        "employee_name": employee.name,
+        "target_date": target_date.isoformat(),
+        "shift_type_id": shift_id,
+        "shift_symbol": shift_id,
+        "restriction_type": "勤務区分の使用状態",
+        "reason": "勤務区分が使用停止または存在しません",
+        "message": (
+            f"{employee.name} {target_date.isoformat()} {shift_id}: "
+            "勤務区分が使用停止または存在しないため配置できません。"
+        ),
+        "suggestion": "勤務区分の使用状態と固定勤務を確認してください。",
     }
 
 
@@ -138,11 +261,7 @@ def _eligible_shift(
 ) -> bool:
     def has_explicit_shift_request() -> bool:
         request = context.requests.get((employee.id, target_date))
-        return (
-            request is not None
-            and request.request_type == RequestType.SHIFT
-            and request.shift_type_id == shift.id
-        )
+        return is_explicit_shift_request(request, shift.id)
 
     def has_part_weekly_default_shift() -> bool:
         if (employee.id, target_date) in context.part_default_suppressions:
@@ -161,14 +280,30 @@ def _eligible_shift(
         ):
             return False
         return is_shift_allowed(
-            context, employee, target_date, shift, phase=phase, request_mode=True
+            context,
+            employee,
+            target_date,
+            shift,
+            phase=phase,
+            request_mode=True,
+            ignore_employee_bans=has_explicit_shift_request(),
         )
     override_key = (employee.id, target_date)
     if override_key in request_overrides and request_overrides[override_key] == shift.id:
         return is_shift_allowed(
             context, employee, target_date, shift, phase=phase, request_mode=True
         )
-    if has_explicit_shift_request() or has_part_weekly_default_shift():
+    if has_explicit_shift_request():
+        return is_shift_allowed(
+            context,
+            employee,
+            target_date,
+            shift,
+            phase=phase,
+            request_mode=True,
+            ignore_employee_bans=True,
+        )
+    if has_part_weekly_default_shift():
         return is_shift_allowed(
             context, employee, target_date, shift, phase=phase, request_mode=True
         )
@@ -395,12 +530,13 @@ def solve_context(
                         relief_penalties.append(10 * variable)
                     day_variables[(employee.id, target_date)].append(variable)
             if not day_variables[(employee.id, target_date)]:
-                return SolveResult(
-                    status=SolverStatus.INFEASIBLE,
+                issue = _no_assignable_shift_issue(
+                    context,
+                    employee,
+                    target_date,
                     phase=phase,
-                    message=f"{employee.name}の{target_date.isoformat()}に配置可能な勤務がありません",
-                    elapsed_seconds=time.monotonic() - started,
                 )
+                return _issue_result(issue, phase=phase, started=started)
             model.add_exactly_one(day_variables[(employee.id, target_date)])
 
     def var(employee_id: str, target_date: date, shift_id: str) -> cp_model.IntVar | None:
@@ -440,12 +576,26 @@ def solve_context(
     for (employee_id, target_date), shift_id in boundary_fixed.items():
         boundary_var = var(employee_id, target_date, shift_id)
         if boundary_var is None:
-            return SolveResult(
-                status=SolverStatus.INFEASIBLE,
-                message=f"{target_date.isoformat()}の前期間繰越勤務を配置できません",
+            employee = employees_by_id[employee_id]
+            shift = shifts_by_id.get(shift_id)
+            if shift is None:
+                issue = _inactive_shift_issue(
+                    employee,
+                    target_date,
+                    shift_id,
+                    code="BOUNDARY_SHIFT_UNAVAILABLE",
+                )
+                return _issue_result(issue, phase=phase, started=started)
+            issue = _unavailable_shift_issue(
+                context,
+                employee,
+                target_date,
+                shift,
+                code="BOUNDARY_SHIFT_UNAVAILABLE",
                 phase=phase,
-                elapsed_seconds=time.monotonic() - started,
             )
+            issue["suggestion"] = "前月確定版と対象期間初日の希望・禁止設定を確認してください。"
+            return _issue_result(issue, phase=phase, started=started)
         model.add(boundary_var == 1)
 
     # Post-night shifts are derived states and cannot be selected without a matching prior night.
@@ -538,12 +688,27 @@ def solve_context(
     for (employee_id, target_date), shift_id in context.fixed_assignments.items():
         fixed_var = var(employee_id, target_date, shift_id)
         if fixed_var is None:
-            return SolveResult(
-                status=SolverStatus.INFEASIBLE,
-                message=f"固定セル {target_date.isoformat()} を配置できません",
+            employee = employees_by_id[employee_id]
+            shift = shifts_by_id.get(shift_id)
+            if shift is None:
+                issue = _inactive_shift_issue(
+                    employee,
+                    target_date,
+                    shift_id,
+                    code="FIXED_ASSIGNMENT_UNAVAILABLE",
+                )
+                return _issue_result(issue, phase=phase, started=started)
+            request_item = context.requests.get((employee_id, target_date))
+            issue = _unavailable_shift_issue(
+                context,
+                employee,
+                target_date,
+                shift,
+                code="FIXED_ASSIGNMENT_UNAVAILABLE",
                 phase=phase,
-                elapsed_seconds=time.monotonic() - started,
+                explicit_request=is_explicit_shift_request(request_item, shift_id),
             )
+            return _issue_result(issue, phase=phase, started=started)
         model.add(fixed_var == 1)
 
     for (employee_id, target_date), request_item in context.requests.items():
@@ -554,12 +719,26 @@ def solve_context(
                 continue
             requested_var = var(employee_id, target_date, override_shift_id)
             if requested_var is None:
-                return SolveResult(
-                    status=SolverStatus.INFEASIBLE,
-                    message=f"{target_date.isoformat()}の変更候補を配置できません",
-                    phase=phase,
-                    elapsed_seconds=time.monotonic() - started,
+                employee = employees_by_id[employee_id]
+                shift = shifts_by_id.get(override_shift_id)
+                issue = (
+                    _unavailable_shift_issue(
+                        context,
+                        employee,
+                        target_date,
+                        shift,
+                        code="REQUEST_OVERRIDE_UNAVAILABLE",
+                        phase=phase,
+                    )
+                    if shift is not None
+                    else _inactive_shift_issue(
+                        employee,
+                        target_date,
+                        override_shift_id,
+                        code="REQUEST_OVERRIDE_UNAVAILABLE",
+                    )
                 )
+                return _issue_result(issue, phase=phase, started=started)
             model.add(requested_var == 1)
             continue
         if request_item.request_type == RequestType.OFF:
@@ -570,22 +749,31 @@ def solve_context(
             target_shift_id = request_item.shift_type_id or paid_shift.id
             requested_var = var(employee_id, target_date, target_shift_id)
             if requested_var is None:
-                return SolveResult(
-                    status=SolverStatus.INFEASIBLE,
-                    message=f"{target_date.isoformat()}の有休希望を配置できません",
+                issue = _unavailable_shift_issue(
+                    context,
+                    employees_by_id[employee_id],
+                    target_date,
+                    shifts_by_id[target_shift_id],
+                    code="PAID_LEAVE_REQUEST_UNAVAILABLE",
                     phase=phase,
-                    elapsed_seconds=time.monotonic() - started,
                 )
+                return _issue_result(issue, phase=phase, started=started)
             model.add(requested_var == 1)
         elif request_item.request_type == RequestType.SHIFT and request_item.shift_type_id:
             requested_var = var(employee_id, target_date, request_item.shift_type_id)
             if requested_var is None:
-                return SolveResult(
-                    status=SolverStatus.INFEASIBLE,
-                    message=f"{target_date.isoformat()}の勤務希望を配置できません",
+                issue = _unavailable_shift_issue(
+                    context,
+                    employees_by_id[employee_id],
+                    target_date,
+                    shifts_by_id[request_item.shift_type_id],
+                    code="SHIFT_REQUEST_UNAVAILABLE",
                     phase=phase,
-                    elapsed_seconds=time.monotonic() - started,
+                    explicit_request=is_explicit_shift_request(
+                        request_item, request_item.shift_type_id
+                    ),
                 )
+                return _issue_result(issue, phase=phase, started=started)
             model.add(requested_var == 1)
         elif request_item.request_type == RequestType.GENERIC_NIGHT:
             night_vars = [
@@ -595,9 +783,29 @@ def solve_context(
                 and (variable := var(employee_id, target_date, shift.id)) is not None
             ]
             if not night_vars:
+                employee = employees_by_id[employee_id]
+                message = (
+                    f"{employee.name} {target_date.isoformat()} 夜: "
+                    "配置可能な夜勤勤務がありません。夜勤権限、所属、禁止設定を確認してください。"
+                )
                 return SolveResult(
                     status=SolverStatus.INFEASIBLE,
-                    message=f"{target_date.isoformat()}の夜勤希望候補がありません",
+                    message=message,
+                    constraint_issues=[
+                        {
+                            "code": "GENERIC_NIGHT_UNAVAILABLE",
+                            "severity": "ERROR",
+                            "employee_id": employee.id,
+                            "employee_name": employee.name,
+                            "target_date": target_date.isoformat(),
+                            "shift_type_id": None,
+                            "shift_symbol": "夜",
+                            "restriction_type": "夜勤候補",
+                            "reason": "配置可能な夜勤勤務がありません",
+                            "message": message,
+                            "suggestion": "夜勤権限、所属、禁止設定を確認してください。",
+                        }
+                    ],
                     phase=phase,
                     elapsed_seconds=time.monotonic() - started,
                 )
@@ -616,12 +824,15 @@ def solve_context(
             if pattern and not pattern_suppressed and not request_item:
                 fixed_var = var(employee.id, target_date, pattern.shift_type_id)
                 if fixed_var is None:
-                    return SolveResult(
-                        status=SolverStatus.INFEASIBLE,
-                        message=f"{employee.name}の固定勤務を配置できません",
+                    issue = _unavailable_shift_issue(
+                        context,
+                        employee,
+                        target_date,
+                        shifts_by_id[pattern.shift_type_id],
+                        code="PART_PATTERN_UNAVAILABLE",
                         phase=phase,
-                        elapsed_seconds=time.monotonic() - started,
                     )
+                    return _issue_result(issue, phase=phase, started=started)
                 model.add(fixed_var == 1)
             elif not request_item:
                 model.add(var(employee.id, target_date, rest_shift.id) == 1)  # type: ignore[arg-type]
@@ -1352,6 +1563,8 @@ def generate_schedule(
         "message": result.message,
         "performance": _performance_payload(result),
     }
+    if result.constraint_issues:
+        response["constraint_issues"] = result.constraint_issues
     if result.staffing_group_shortfalls:
         response["staffing_group_shortfalls"] = result.staffing_group_shortfalls
     if result.status in {SolverStatus.SUCCESS, SolverStatus.FEASIBLE_TIMEOUT}:

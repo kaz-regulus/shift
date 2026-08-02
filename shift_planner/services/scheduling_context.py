@@ -817,8 +817,15 @@ def load_context(
         if shift_request.shift_type_id and not any(
             shift.id == shift_request.shift_type_id for shift in shifts
         ):
+            employee_label = employee.name if employee else shift_request.employee_id
+            shift_label = (
+                shift_request.shift_type.symbol
+                if shift_request.shift_type is not None
+                else shift_request.shift_type_id
+            )
             errors.append(
-                f"{target_date.isoformat()}の希望勤務は使用停止または存在しない勤務区分です"
+                f"{employee_label} {target_date.isoformat()} {shift_label}: "
+                "希望勤務が使用停止または存在しない勤務区分です。勤務区分の使用状態を確認してください。"
             )
     if errors:
         raise SchedulingInputError(errors)

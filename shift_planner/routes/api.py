@@ -67,6 +67,7 @@ from shift_planner.services.precheck import (
     adjust_period_holiday_targets_to_fixed_requests,
     adjust_period_paid_leave_targets_to_fixed_requests,
     precheck_context,
+    requested_shift_constraint_issues,
     suggestions_from_precheck,
 )
 from shift_planner.services.period_settings import ensure_period_employee_settings
@@ -1374,10 +1375,30 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
     period = session.get(SchedulePeriod, period_id)
     if not period:
         return not_found("対象期間が見つかりません")
+    raw_payload = request.get_json() or []
+    if isinstance(raw_payload, dict):
+        request_items = raw_payload.get("requests", [])
+        external_night_leader_items = raw_payload.get("external_night_leaders")
+    else:
+        request_items = raw_payload
+        external_night_leader_items = None
+    if not isinstance(request_items, list) or (
+        external_night_leader_items is not None
+        and not isinstance(external_night_leader_items, list)
+    ):
+        return jsonify({"error": "勤務希望の保存形式が正しくありません"}), 400
     try:
         payloads = [
-            ShiftRequestPayload.model_validate(item) for item in (request.get_json() or [])
+            ShiftRequestPayload.model_validate(item) for item in request_items
         ]
+        external_night_leader_payloads = (
+            [
+                ExternalNightLeaderPayload.model_validate(item)
+                for item in external_night_leader_items
+            ]
+            if external_night_leader_items is not None
+            else None
+        )
     except ValidationError as error:
         return validation_error(error)
     employees = {
@@ -1453,6 +1474,9 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
                 ),
                 400,
             )
+    for leader_payload in external_night_leader_payloads or []:
+        if not period.start_date <= leader_payload.target_date <= period.end_date:
+            return jsonify({"error": "外部夜勤リーダーの日付が対象期間外です"}), 400
     session.execute(
         delete(ShiftRequest).where(
             ShiftRequest.period_id == period_id,
@@ -1479,10 +1503,27 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
     paid_leave_adjustments = adjust_period_paid_leave_targets_to_fixed_requests(
         session, period_id
     )
+    session.flush()
+    ensure_period_employee_settings(session, period_id)
+    request_context = load_context(session, period_id)
+    _, ban_overrides = requested_shift_constraint_issues(request_context)
+    if external_night_leader_payloads is not None:
+        session.execute(
+            delete(ExternalNightLeader).where(ExternalNightLeader.period_id == period_id)
+        )
+        for leader_payload in external_night_leader_payloads:
+            session.add(
+                ExternalNightLeader(period_id=period_id, **leader_payload.model_dump())
+            )
     session.commit()
     return jsonify(
         {
             "updated": len(payloads),
+            "updated_external_night_leaders": (
+                len(external_night_leader_payloads)
+                if external_night_leader_payloads is not None
+                else None
+            ),
             "holiday_adjustments": holiday_adjustments,
             "holiday_adjustment_message": _format_holiday_adjustment_message(
                 holiday_adjustments
@@ -1491,6 +1532,8 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
             "paid_leave_adjustment_message": _format_paid_leave_adjustment_message(
                 paid_leave_adjustments
             ),
+            "ban_overrides": ban_overrides,
+            "constraint_issues": ban_overrides,
         }
     )
 
@@ -1508,14 +1551,16 @@ def replace_external_night_leaders(period_id: str) -> Response | tuple[Response,
         ]
     except ValidationError as error:
         return validation_error(error)
-    for payload in payloads:
-        if not period.start_date <= payload.target_date <= period.end_date:
+    for leader_payload in payloads:
+        if not period.start_date <= leader_payload.target_date <= period.end_date:
             return jsonify({"error": "外部夜勤リーダーの日付が対象期間外です"}), 400
     session.execute(
         delete(ExternalNightLeader).where(ExternalNightLeader.period_id == period_id)
     )
-    for payload in payloads:
-        session.add(ExternalNightLeader(period_id=period_id, **payload.model_dump()))
+    for leader_payload in payloads:
+        session.add(
+            ExternalNightLeader(period_id=period_id, **leader_payload.model_dump())
+        )
     session.commit()
     return jsonify({"updated": len(payloads)})
 
@@ -1587,6 +1632,8 @@ def generate(period_id: str) -> Response | tuple[Response, int]:
                     ),
                     "precheck_issues": precheck["issues"],
                     "warnings": precheck["warnings"],
+                    "constraint_issues": precheck["constraint_issues"],
+                    "ban_overrides": precheck["ban_overrides"],
                     "suggestions": precheck["suggestions"],
                     "holiday_adjustments": holiday_adjustments,
                     "holiday_adjustment_message": _format_holiday_adjustment_message(
@@ -1620,6 +1667,11 @@ def generate(period_id: str) -> Response | tuple[Response, int]:
         paid_leave_adjustments
     )
     result["warnings"] = [*precheck["warnings"], *result.get("warnings", [])]
+    result["ban_overrides"] = precheck["ban_overrides"]
+    result["constraint_issues"] = [
+        *precheck["constraint_issues"],
+        *result.get("constraint_issues", []),
+    ]
     if not result.get("version") and not result.get("message"):
         errors = result.get("errors")
         result["message"] = (

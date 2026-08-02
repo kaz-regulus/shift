@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import zipfile
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -127,18 +128,38 @@ def restore_backup_zip(path: Path) -> dict[str, Any]:
         # Backup pruning may remove an older ZIP from the same day, so extraction
         # must finish before creating the safety backup.
         safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
-        dispose_database()
-        for target in _database_sidecar_paths(config.database_path):
-            safe_unlink(target, missing_ok=True)
-        temporary_target = config.database_path.with_name(f".{config.database_path.name}.restore.tmp")
-        safe_copy2(restored_path, temporary_target)
-        safe_replace(temporary_target, config.database_path)
-        restored_sha256 = _sha256(config.database_path)
-        if restored_sha256 != manifest.get("database_sha256"):
-            raise RuntimeError("復元したDBのチェックサムがバックアップと一致しません")
-        _check_sqlite_integrity(config.database_path)
-        initialize_database(config)
-        _check_sqlite_integrity(config.database_path)
+        temporary_target = config.database_path.with_name(
+            f".{config.database_path.name}.{datetime.now().strftime('%Y%m%d%H%M%S%f')}.restore.tmp"
+        )
+        database_disposed = False
+        try:
+            # Prepare and validate the replacement before touching the live DB. If
+            # copying fails because another process holds a file, the current DB
+            # remains available.
+            safe_copy2(restored_path, temporary_target)
+            if _sha256(temporary_target) != manifest.get("database_sha256"):
+                raise RuntimeError("復元準備中のDBチェックサムがバックアップと一致しません")
+            _check_sqlite_integrity(temporary_target)
+
+            dispose_database()
+            database_disposed = True
+            for target in _database_sidecar_paths(config.database_path)[1:]:
+                safe_unlink(target, missing_ok=True)
+            safe_replace(temporary_target, config.database_path)
+            restored_sha256 = _sha256(config.database_path)
+            if restored_sha256 != manifest.get("database_sha256"):
+                raise RuntimeError("復元したDBのチェックサムがバックアップと一致しません")
+            _check_sqlite_integrity(config.database_path)
+            initialize_database(config)
+            database_disposed = False
+            _check_sqlite_integrity(config.database_path)
+        except Exception:
+            if database_disposed and config.database_path.exists():
+                initialize_database(config)
+            raise
+        finally:
+            with suppress(OSError, FileBusyError):
+                safe_unlink(temporary_target, missing_ok=True)
     return {
         "success": True,
         "manifest": manifest,

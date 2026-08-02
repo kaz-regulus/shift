@@ -403,6 +403,26 @@ describe("external night leader row", () => {
     expect(html).not.toContain("external-night-leader-input");
     expect(html).not.toContain("data-external-leader-date");
   });
+
+  it("keeps unsaved leader names in a draft across request-grid redraws", () => {
+    const source = readFileSync("frontend/features/schedule.ts", "utf8");
+
+    expect(source).toContain("externalNightLeaderDraft");
+    expect(source).toContain(
+      "topRowsHtml: () => this.externalNightLeaderTopRow(this.period!)"
+    );
+    expect(source).toContain("Array.from(this.externalNightLeaderDraft)");
+    expect(source).toContain('registerDirtyProvider(');
+  });
+
+  it("saves requests and external night leaders atomically", () => {
+    const source = readFileSync("frontend/features/schedule.ts", "utf8");
+
+    expect(source).toContain("external_night_leaders: externalLeaders");
+    expect(source).not.toContain(
+      "`/api/periods/${this.period.id}/external-night-leaders`"
+    );
+  });
 });
 
 describe("absence dialog", () => {

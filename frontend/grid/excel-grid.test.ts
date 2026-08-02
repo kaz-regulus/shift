@@ -796,6 +796,44 @@ describe("ExcelGrid", () => {
     grid.destroy();
   });
 
+  it("rebuilds dynamic top rows from their latest draft value", () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    let externalLeader = "Leader A";
+    container.addEventListener("input", (event) => {
+      const input = event.target;
+      if (input instanceof HTMLInputElement && input.dataset.externalLeaderDate) {
+        externalLeader = input.value;
+      }
+    });
+    const grid = new ExcelGrid({
+      key: "dynamic-top-row-grid",
+      container,
+      rows: [{ id: "e1", label: "Employee A" }],
+      columns: [{ id: "d1", label: "1" }],
+      values: {},
+      topRowsHtml: () =>
+        `<tr><th>External</th><td><input data-external-leader-date="d1" value="${externalLeader}"></td></tr>`,
+      startEditOnCellClick: true,
+      resolvePaste: async () => ({ values: [], errors: [] })
+    });
+    const externalInput = container.querySelector<HTMLInputElement>(
+      "[data-external-leader-date]"
+    );
+    if (!externalInput) throw new Error("External leader input was not rendered.");
+    externalInput.value = "Leader B";
+    externalInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    container
+      .querySelector<HTMLButtonElement>("[data-grid-row]")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    expect(
+      container.querySelector<HTMLInputElement>("[data-external-leader-date]")?.value
+    ).toBe("Leader B");
+    grid.destroy();
+  });
+
   it("does not keep picker CSS and uses full-width cell controls", () => {
     const css = readFileSync("frontend/app.css", "utf8");
 

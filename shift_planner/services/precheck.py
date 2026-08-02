@@ -19,7 +19,13 @@ from shift_planner.services.period_settings import ensure_period_employee_settin
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
 )
-from shift_planner.services.restrictions import is_shift_allowed
+from shift_planner.services.restrictions import (
+    is_explicit_shift_request,
+    is_sequence_banned,
+    is_shift_allowed,
+    shift_ban_reasons,
+    shift_restriction_reasons,
+)
 from shift_planner.services.scheduling_context import (
     SchedulingContext,
     employee_can_cover_part_replacement,
@@ -36,6 +42,154 @@ AUTO_HALF_HOLIDAY_CODES = {
     "SHIFT_REST_EARLY",
 }
 MAX_HALF_HOLIDAY_ASSIGNMENTS = 2
+
+
+def _request_constraint_issue(
+    employee: Employee,
+    target_date: date,
+    shift: ShiftType,
+    reason: Any,
+    *,
+    severity: str,
+    code: str,
+    overridden: bool = False,
+) -> dict[str, Any]:
+    suffix = (
+        "を勤務希望により一時解除しました。"
+        if overridden
+        else "と競合しているため配置できません。"
+    )
+    return {
+        "code": code,
+        "severity": severity,
+        "employee_id": employee.id,
+        "employee_name": employee.name,
+        "target_date": target_date.isoformat(),
+        "shift_type_id": shift.id,
+        "shift_symbol": shift.symbol,
+        "restriction_type": reason.restriction_type,
+        "reason": reason.reason,
+        "message": (
+            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+            f"{reason.reason}{suffix}"
+        ),
+        "suggestion": "" if overridden else reason.suggestion,
+    }
+
+
+def requested_shift_constraint_issues(
+    context: SchedulingContext,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    issues: list[dict[str, Any]] = []
+    ban_overrides: list[dict[str, Any]] = []
+    employees = {employee.id: employee for employee in context.employees}
+    for (employee_id, target_date), request in context.requests.items():
+        if request.request_type != RequestType.SHIFT or not request.shift_type_id:
+            continue
+        employee = employees.get(employee_id)
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if not employee or not shift:
+            continue
+        explicit_request = is_explicit_shift_request(request, shift.id)
+        if explicit_request:
+            for reason in shift_ban_reasons(context, employee.id, target_date, shift):
+                ban_overrides.append(
+                    _request_constraint_issue(
+                        employee,
+                        target_date,
+                        shift,
+                        reason,
+                        severity="WARNING",
+                        code="REQUEST_BAN_OVERRIDDEN",
+                        overridden=True,
+                    )
+                )
+        for reason in shift_restriction_reasons(
+            context,
+            employee,
+            target_date,
+            shift,
+            phase=5,
+            request_mode=True,
+            ignore_employee_bans=explicit_request,
+        ):
+            issues.append(
+                _request_constraint_issue(
+                    employee,
+                    target_date,
+                    shift,
+                    reason,
+                    severity="ERROR",
+                    code="REQUEST_SHIFT_RESTRICTION_CONFLICT",
+                )
+            )
+    return issues, ban_overrides
+
+
+def fixed_sequence_constraint_issues(context: SchedulingContext) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    for employee in context.employees:
+        for target_date in context.dates:
+            request = context.requests.get((employee.id, target_date))
+            current_shift_id = (
+                request.shift_type_id
+                if request
+                and request.request_type == RequestType.SHIFT
+                and request.shift_type_id
+                else context.fixed_assignments.get((employee.id, target_date))
+            )
+            if not current_shift_id:
+                continue
+            previous_date = target_date - timedelta(days=1)
+            previous_request = context.requests.get((employee.id, previous_date))
+            previous_shift_id = (
+                previous_request.shift_type_id
+                if previous_request
+                and previous_request.request_type == RequestType.SHIFT
+                and previous_request.shift_type_id
+                else context.fixed_assignments.get((employee.id, previous_date))
+            )
+            if not previous_shift_id and previous_date < context.period.start_date:
+                previous_assignment = context.previous_assignments.get(
+                    (employee.id, previous_date)
+                )
+                previous_shift_id = (
+                    previous_assignment.shift_type_id if previous_assignment else None
+                )
+            previous_shift = context.shifts_by_id.get(previous_shift_id or "")
+            current_shift = context.shifts_by_id.get(current_shift_id)
+            if (
+                not previous_shift
+                or not current_shift
+                or not is_sequence_banned(
+                    context,
+                    employee.id,
+                    previous_shift,
+                    current_shift,
+                )
+            ):
+                continue
+            issues.append(
+                {
+                    "code": "FIXED_SEQUENCE_BAN_CONFLICT",
+                    "severity": "ERROR",
+                    "employee_id": employee.id,
+                    "employee_name": employee.name,
+                    "target_date": target_date.isoformat(),
+                    "shift_type_id": current_shift.id,
+                    "shift_symbol": current_shift.symbol,
+                    "restriction_type": "前後勤務禁止",
+                    "reason": (
+                        f"{previous_shift.symbol}から{current_shift.symbol}への前後勤務禁止"
+                    ),
+                    "message": (
+                        f"{employee.name} {previous_date.isoformat()}→{target_date.isoformat()}: "
+                        f"{previous_shift.symbol}から{current_shift.symbol}への前後勤務禁止と競合しています。"
+                    ),
+                    "suggestion": "勤務希望または職員詳細の前後勤務禁止を確認してください。",
+                }
+            )
+    return issues
 
 
 def _days(units: int) -> str:
@@ -190,6 +344,10 @@ def requested_work_streak_issues(context: SchedulingContext) -> list[dict[str, A
 def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any]]]:
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    request_issues, ban_overrides = requested_shift_constraint_issues(context)
+    issues.extend(request_issues)
+    issues.extend(fixed_sequence_constraint_issues(context))
+    warnings.extend(ban_overrides)
     fixed_holidays = fixed_holiday_units_by_employee(context)
     half_holidays = half_holiday_request_details(context)
     issues.extend(requested_work_streak_issues(context))
@@ -452,6 +610,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                         and request.shift_type_id == shift.id
                     )
                 )
+                explicit_request = is_explicit_shift_request(request, shift.id)
                 if (
                     (shift.request_only or shift.code in request_required_codes)
                     and not explicit_shift
@@ -467,6 +626,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                     shift,
                     phase=5,
                     request_mode=explicit_shift,
+                    ignore_employee_bans=explicit_request,
                 ):
                     can_work_group = True
                     break
@@ -488,7 +648,12 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 }
             )
 
-    return {"issues": issues, "warnings": warnings}
+    return {
+        "issues": issues,
+        "warnings": warnings,
+        "constraint_issues": [*issues, *ban_overrides],
+        "ban_overrides": ban_overrides,
+    }
 
 
 def fixed_units_to_days(units: int) -> float:

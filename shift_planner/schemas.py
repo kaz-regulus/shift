@@ -216,7 +216,7 @@ class PartWeeklyDefaultItem(ApiModel):
     @model_validator(mode="after")
     def validate_request(self) -> PartWeeklyDefaultItem:
         if self.request_type == RequestType.SHIFT and not self.shift_type_id:
-            raise ValueError("???????????shift_type_id?????")
+            raise ValueError("通常曜日既定の勤務希望には勤務区分が必要です")
         if self.request_type in {RequestType.OFF, RequestType.PAID_LEAVE, None}:
             self.shift_type_id = None
         return self
@@ -231,7 +231,7 @@ class PartNthWeekdayDefaultItem(ApiModel):
     @model_validator(mode="after")
     def validate_request(self) -> PartNthWeekdayDefaultItem:
         if self.request_type == RequestType.SHIFT and not self.shift_type_id:
-            raise ValueError("????????????shift_type_id?????")
+            raise ValueError("第n曜日既定の勤務希望には勤務区分が必要です")
         if self.request_type in {RequestType.OFF, RequestType.PAID_LEAVE, None}:
             self.shift_type_id = None
         return self

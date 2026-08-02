@@ -14,7 +14,7 @@ from shift_planner.services.precheck import precheck_context, suggestions_from_p
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
 )
-from shift_planner.services.restrictions import is_shift_allowed
+from shift_planner.services.restrictions import is_explicit_shift_request, is_shift_allowed
 from shift_planner.services.scheduling_context import SchedulingInputError, load_context
 from shift_planner.services.solver import solve_with_relief_stages
 
@@ -123,6 +123,7 @@ def _staffing_group_summary(
                 if not shift:
                     continue
                 explicit_shift = explicit_shift_id == shift.id
+                explicit_request = is_explicit_shift_request(request_item, shift.id)
                 if (
                     (shift.request_only or shift.code in REQUEST_REQUIRED_CODES)
                     and not explicit_shift
@@ -139,6 +140,7 @@ def _staffing_group_summary(
                     shift,
                     phase=5,
                     request_mode=explicit_shift,
+                    ignore_employee_bans=explicit_request,
                 ):
                     can_work_group = True
                     break
@@ -467,6 +469,8 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
             "suggestions": legacy_suggestions,
             "precheck_issues": precheck["issues"],
             "warnings": precheck["warnings"],
+            "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "diagnostic_issues": [
                 *_precheck_diagnostic_issues(precheck["issues"]),
@@ -499,6 +503,8 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
             "suggestions": [],
             "precheck_issues": precheck["issues"],
             "warnings": precheck["warnings"],
+            "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
             "diagnostic_issues": diagnostic_issues,
             "recommendations": recommendations,
             "relaxation_candidates": relaxation_candidates,
@@ -604,6 +610,8 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
         "suggestions": suggestions,
         "precheck_issues": precheck["issues"],
         "warnings": precheck["warnings"],
+        "constraint_issues": precheck["constraint_issues"],
+        "ban_overrides": precheck["ban_overrides"],
         "diagnostic_issues": [],
         "recommendations": recommendations,
         "relaxation_candidates": relaxation_candidates,

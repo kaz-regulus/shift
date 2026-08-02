@@ -14,7 +14,12 @@ from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
 )
 from shift_planner.services.request_staffing import request_only_staffing_minimums
-from shift_planner.services.restrictions import is_sequence_banned, is_shift_allowed
+from shift_planner.services.restrictions import (
+    is_explicit_shift_request,
+    is_sequence_banned,
+    is_shift_allowed,
+    shift_restriction_reasons,
+)
 from shift_planner.services.shift_helpers import is_extra_early_shift
 from shift_planner.services.scheduling_context import (
     SchedulingInputError,
@@ -199,11 +204,7 @@ def validate_assignment_map(
         for target_date, shift_id in employee_assignments.items():
             shift = shifts[shift_id]
             request_item = context.requests.get((employee.id, target_date))
-            explicit_request = (
-                request_item is not None
-                and request_item.request_type == RequestType.SHIFT
-                and request_item.shift_type_id == shift_id
-            )
+            explicit_request = is_explicit_shift_request(request_item, shift_id)
             pattern = context.part_patterns.get((employee.id, target_date.weekday()))
             part_weekly_default = (
                 pattern is not None
@@ -223,10 +224,29 @@ def validate_assignment_map(
                 )
             if (
                 shift.category != ShiftCategory.ABSENCE
-                and not is_shift_allowed(context, employee, target_date, shift, phase=5)
+                and not is_shift_allowed(
+                    context,
+                    employee,
+                    target_date,
+                    shift,
+                    phase=5,
+                    request_mode=explicit_request,
+                    ignore_employee_bans=explicit_request,
+                )
             ):
+                reasons = shift_restriction_reasons(
+                    context,
+                    employee,
+                    target_date,
+                    shift,
+                    phase=5,
+                    request_mode=explicit_request,
+                    ignore_employee_bans=explicit_request,
+                )
+                reason_text = "、".join(item.reason for item in reasons) or "現在の配置条件"
                 errors.append(
-                    f"{employee.name}の{target_date.isoformat()}に禁止または所属外の勤務が配置されています"
+                    f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                    f"{reason_text}と競合しています"
                 )
 
         ordered_dates = sorted(employee_assignments)
@@ -242,7 +262,9 @@ def validate_assignment_map(
                 shifts[next_shift_id],
             ):
                 errors.append(
-                    f"{employee.name}の{previous_date.isoformat()}→{next_date.isoformat()}は禁止された勤務組合せです"
+                    f"{employee.name} {previous_date.isoformat()}→{next_date.isoformat()}: "
+                    f"{shifts[previous_shift_id].symbol}から{shifts[next_shift_id].symbol}への"
+                    "前後勤務禁止と競合しています"
                 )
 
         for target_date, shift_id in employee_assignments.items():
@@ -508,27 +530,36 @@ def validate_assignment_map(
 
     for (employee_id, target_date), request_item in context.requests.items():
         actual_shift_id = assignments.get((employee_id, target_date))
+        employee = employees_by_id.get(employee_id)
+        employee_name = employee.name if employee else employee_id
         if not actual_shift_id:
-            errors.append(f"{target_date.isoformat()}の希望が割り当てられていません")
+            errors.append(
+                f"{employee_name} {target_date.isoformat()}: 希望が割り当てられていません"
+            )
             continue
         actual_shift = shifts[actual_shift_id]
         if request_item.request_type == RequestType.OFF and actual_shift.category != ShiftCategory.REST:
-            errors.append(f"{target_date.isoformat()}の希望休が反映されていません")
+            errors.append(f"{employee_name} {target_date.isoformat()} 休: 希望休が反映されていません")
         elif (
             request_item.request_type == RequestType.PAID_LEAVE
             and actual_shift.paid_leave_units == 0
         ):
-            errors.append(f"{target_date.isoformat()}の希望有休が反映されていません")
+            errors.append(f"{employee_name} {target_date.isoformat()} 有休: 希望有休が反映されていません")
         elif (
             request_item.request_type == RequestType.SHIFT
             and actual_shift_id != request_item.shift_type_id
         ):
-            errors.append(f"{target_date.isoformat()}の希望勤務が反映されていません")
+            requested_shift = shifts.get(request_item.shift_type_id or "")
+            requested_symbol = requested_shift.symbol if requested_shift else request_item.shift_type_id
+            errors.append(
+                f"{employee_name} {target_date.isoformat()} {requested_symbol}: "
+                "希望勤務が反映されていません"
+            )
         elif (
             request_item.request_type == RequestType.GENERIC_NIGHT
             and actual_shift.category != ShiftCategory.NIGHT
         ):
-            errors.append(f"{target_date.isoformat()}の夜勤希望が反映されていません")
+            errors.append(f"{employee_name} {target_date.isoformat()} 夜: 夜勤希望が反映されていません")
     return errors, warnings
 
 

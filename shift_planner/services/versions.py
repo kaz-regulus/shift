@@ -428,12 +428,6 @@ def _absence_ui_rest_request_blockers(
     return blockers
 
 
-def _absence_request_blocker_message(blockers: list[dict[str, str]]) -> str:
-    if not blockers:
-        return ""
-    return ABSENCE_FAILURE_MESSAGE
-
-
 def _absence_attempt_holiday_issues(
     attempts: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -814,40 +808,6 @@ def _run_absence_recalculation_windows(
         payload,
         diagnostic_recalculation_dates,
         {key for key, value in request_overrides.items() if value is None},
-    )
-    blocker_message = ""
-    if False and blocking_requests:
-        relaxed_request_overrides: dict[tuple[str, date], str | None] = dict(request_overrides)
-        for item in blocking_requests:
-            relaxed_request_overrides[
-                (item["employee_id"], date.fromisoformat(item["target_date"]))
-            ] = None
-        diagnostic_fixed = _absence_fixed_assignments_for_candidates(
-            source,
-            payload,
-            absence_shift,
-            range_date_set,
-            diagnostic_recalculation_dates,
-            {employee.id for employee in base_context.employees},
-        )
-        diagnostic_result = generate_schedule(
-            source.period_id,
-            time_limit_seconds=max(1, min(20, time_limit_seconds)),
-            request_overrides=relaxed_request_overrides,
-            fixed_assignments=diagnostic_fixed,
-            preferred_assignments={},
-            change_penalty_weight=500,
-            holiday_target_overrides=holiday_target_overrides,
-            staffing_group_relaxations=staffing_group_relaxations,
-            relaxations=relaxation_items,
-            save=False,
-            reason="欠勤補充診断",
-        )
-        if "assignments" in diagnostic_result:
-            blocker_message = _absence_request_blocker_message(blocking_requests)
-    error_message = (
-        blocker_message
-        or "\u6b20\u52e4\u88dc\u5145\u3092\u5b9f\u884c\u3067\u304d\u307e\u305b\u3093\u3002\u8868\u793a\u3055\u308c\u305f\u8a66\u884c\u7d50\u679c\u3092\u78ba\u8a8d\u3057\u3066\u304f\u3060\u3055\u3044\u3002"
     )
     holiday_issues = _absence_attempt_holiday_issues(attempts)
     return {

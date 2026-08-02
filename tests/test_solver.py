@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 from flask import Flask
 from sqlalchemy import select
 
@@ -485,6 +486,99 @@ def test_floor_restriction_and_shift_ban_control_eligibility(
             {(employee.id, target_date): day_4f.id},
         )
 
+
+def test_explicit_request_overrides_nth_weekday_category_ban(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert day_shift is not None
+        target_date = date(2026, 8, 4)  # 第1火曜
+        session.add(
+            EmployeeWeekdayShiftCategoryBan(
+                employee_id=employee.id,
+                nth=1,
+                weekday=1,
+                category=ShiftCategory.DAY,
+            )
+        )
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=day_shift.id,
+                source="UI",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+        assert _eligible_shift(context, employee, target_date, day_shift, 1, {})
+        precheck = precheck_context(context)
+        assert not any(
+            item.get("code") == "REQUEST_SHIFT_RESTRICTION_CONFLICT"
+            for item in precheck["issues"]
+        )
+        override = next(
+            item
+            for item in precheck["ban_overrides"]
+            if item["employee_id"] == employee.id and item["target_date"] == "2026-08-04"
+        )
+        assert override["message"] == (
+            f"{employee.name} 2026-08-04 {day_shift.symbol}: "
+            "第1火曜の日勤禁止を勤務希望により一時解除しました。"
+        )
+        result = generate_schedule(simple_period, time_limit_seconds=20)
+        assert "version" in result
+        assignment = session.scalar(
+            select(Assignment).where(
+                Assignment.version_id == result["version"]["id"],
+                Assignment.employee_id == employee.id,
+                Assignment.target_date == target_date,
+            )
+        )
+        assert assignment is not None
+        assert assignment.shift_type_id == day_shift.id
+        assert validate_version(result["version"]["id"]) == []
+
+
+def test_part_default_does_not_override_employee_ban(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        day_shift = session.scalar(select(ShiftType).where(ShiftType.code == "3_DAY"))
+        assert employee is not None
+        assert day_shift is not None
+        target_date = date(2026, 8, 4)
+        session.add(EmployeeShiftBan(employee_id=employee.id, shift_type_id=day_shift.id))
+        session.add(
+            ShiftRequest(
+                period_id=simple_period,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=RequestType.SHIFT,
+                shift_type_id=day_shift.id,
+                source="PART_DEFAULT",
+            )
+        )
+        session.commit()
+
+        context = load_context(session, simple_period)
+
+        assert not _eligible_shift(context, employee, target_date, day_shift, 1, {})
+        precheck = precheck_context(context)
+        assert any(
+            item.get("code") == "REQUEST_SHIFT_RESTRICTION_CONFLICT"
+            and "勤務種" in item.get("message", "")
+            for item in precheck["issues"]
+        )
 
 def test_weekday_category_ban_controls_eligibility(
     app: Flask, simple_period: str
@@ -1683,7 +1777,7 @@ def test_validator_rejects_full_time_part_time_only_shift_with_request(
 
         errors, _ = validate_assignment_map(context, assignments)
 
-        assert any("禁止または所属外" in message for message in errors)
+        assert any("パート限定勤務" in message for message in errors)
 
 
 def test_validator_reports_unknown_shift_ids_without_crashing(
