@@ -68,3 +68,77 @@ def test_signed_update_is_staged(app: Flask, tmp_path: Path) -> None:
         assert result["update_available"] is True
         staged = Path(result["staged_path"])
         assert (staged / "ShiftPlanner.exe").read_bytes() == b"test-executable"
+
+
+def test_public_release(app, tmp_path, monkeypatch):
+    import shutil
+
+    from scripts import release
+    from shift_planner.services import updater
+
+    monkeypatch.chdir(tmp_path)
+    private = Ed25519PrivateKey.generate()
+    monkeypatch.setenv(
+        "RELEASE_PUBLIC_KEY", base64.b64encode(private.public_key().public_bytes_raw()).decode()
+    )
+    monkeypatch.setenv(
+        "RELEASE_SIGNING_KEY", base64.b64encode(private.private_bytes_raw()).decode()
+    )
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "42")
+    Path("shift_planner").mkdir()
+    Path("shift_planner/__init__.py").write_text('APP_VERSION = "0.1.0"')
+    release.main("prepare")
+    root = Path("dist/ShiftPlanner")
+    (root / "_internal").mkdir(parents=True)
+    shutil.copy("release-public.pem", root / "_internal")
+    (root / "ShiftPlanner.exe").write_bytes(b"app")
+    release.main("package")
+    release.main("sign")
+    tag = "v1.0.42"
+    calls = []
+
+    def download(endpoint, output, limit):
+        calls.append(endpoint)
+        if endpoint == "/latest":
+            output.write_text(
+                json.dumps(
+                    {
+                        "tag_name": tag,
+                        "assets": [
+                            {"name": "manifest.json", "id": 1},
+                            {"name": "package.zip", "id": 2},
+                        ],
+                    }
+                )
+            )
+        else:
+            shutil.copy(output.name, output)
+
+    monkeypatch.setattr(updater, "_download", download)
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    with app.app_context():
+        key = Path("release-public.pem")
+        result = updater._github_update(folder, key)
+        assert Path(result["staged_path"], "ShiftPlanner.exe").read_bytes() == b"app"
+        assert calls == ["/latest", "/assets/1", "/assets/2"]
+        Path("package.zip").write_bytes(b"modified")
+        assert not updater._github_update(folder, key)["success"]
+        tag = "v0.1.0"
+        calls.clear()
+        assert not updater._github_update(folder, key)["update_available"]
+        assert calls == ["/latest"]
+
+
+def test_asset_redirect_drops_token():
+    import urllib.request
+
+    from shift_planner.services.updater import RELEASE_API, _SecureRedirect
+
+    req = urllib.request.Request(RELEASE_API)
+    req.add_unredirected_header("Authorization", "Bearer dummy")
+    redirect = _SecureRedirect()
+    redirected = redirect.redirect_request(req, None, 302, "", {}, "https://example.org/zip")
+    assert not redirected.has_header("Authorization")
+    with pytest.raises(ValueError):
+        redirect.redirect_request(req, None, 302, "", {}, "http://example.org/zip")

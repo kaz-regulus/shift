@@ -11,7 +11,10 @@ datas = [
     (str(project_root / "alembic.ini"), "."),
 ]
 initial_settings_dir = project_root / "initial-settings"
-if initial_settings_dir.exists():
+release_key = project_root / "release-public.pem"
+if release_key.exists():
+    datas.append((str(release_key), "."))
+elif initial_settings_dir.exists():
     datas.append((str(initial_settings_dir), "initial-settings"))
 datas += collect_data_files("ortools")
 binaries = collect_dynamic_libs("ortools")

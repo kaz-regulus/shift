@@ -25,15 +25,15 @@ def main() -> None:
         try:
             from shift_planner.services.updater import schedule_staged_update, stage_update
 
-            update = stage_update()
+            update = {} if os.environ.pop("SHIFT_SKIP_UPDATE", None) else stage_update()
             if update.get("success") and update.get("update_available"):
                 scheduled = schedule_staged_update(Path(str(update["staged_path"])))
                 if scheduled.get("scheduled"):
                     return
         except Exception as error:
-            logger.exception("Automatic update check failed")
+            logger.warning("更新を確認できませんでした (%s)", type(error).__name__)
             (config.data_dir / "update-error.log").write_text(
-                f"{type(error).__name__}: {error}",
+                f"更新を確認できませんでした: {type(error).__name__}",
                 encoding="utf-8",
             )
 
