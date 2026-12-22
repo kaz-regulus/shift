@@ -238,9 +238,8 @@ try {
 """,
         encoding="utf-8",
     )
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-        subprocess, "DETACHED_PROCESS", 0
-    )
+    # Windows PowerShell can exit before running the script with DETACHED_PROCESS.
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
         [
             "powershell.exe",

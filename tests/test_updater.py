@@ -130,6 +130,30 @@ def test_public_release(app, tmp_path, monkeypatch):
         assert calls == ["/latest"]
 
 
+def test_windows_update_helper_runs_script(app, tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from shift_planner.services.updater import schedule_staged_update
+
+    install = tmp_path / "install"
+    (install / "_internal").mkdir(parents=True)
+    exe = install / "ShiftPlanner.exe"
+    exe.touch()
+    staged = app.config["APP_CONFIG"].data_dir / "updates" / "1.0.3"
+    staged.mkdir(parents=True)
+    (staged / exe.name).touch()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 8, raising=False)
+    options = {}
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kwargs: options.update(kwargs))
+    with app.app_context():
+        assert schedule_staged_update(staged)["scheduled"]
+    assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+
 def test_asset_redirect_drops_token():
     import urllib.request
 
