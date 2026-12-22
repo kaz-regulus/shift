@@ -19,6 +19,7 @@ from shift_planner.services.precheck import (
 )
 from shift_planner.services.scheduling_context import load_context
 from shift_planner.services.solver import generate_schedule
+from shift_planner.services.search_control import SearchControl, SearchStopped, active_search
 
 RUNNING_STATUSES = {"queued", "running"}
 MAX_RETAINED_COMPLETED_JOBS = 50
@@ -49,6 +50,8 @@ class GenerationJob:
     result: dict[str, Any] | None = None
     errors: list[str] = field(default_factory=list)
     existing: bool = False
+    control: SearchControl = field(default_factory=SearchControl)
+    guard: threading.Lock = field(default_factory=threading.Lock)
     staffing_group_relaxations: dict[tuple[str, Any], int] = field(default_factory=dict)
     staffing_group_relaxation_items: list[dict[str, Any]] = field(default_factory=list)
 
@@ -80,6 +83,8 @@ class GenerationJob:
             "elapsed_seconds": self.elapsed_seconds(),
             "max_seconds": self.max_seconds,
         }
+        if self.control.preview.get("version"):
+            payload["version"] = self.control.preview["version"]
         if self.result:
             payload.update({key: value for key, value in self.result.items() if key != "status"})
             payload["solver_status"] = self.result.get("status")
@@ -87,6 +92,8 @@ class GenerationJob:
             payload["errors"] = self.errors
         if self.existing:
             payload["existing"] = True
+        if self.control.stopped.is_set():
+            payload["improvement_available"] = False
         return payload
 
 
@@ -261,6 +268,20 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                 )
                 return
 
+            # CP-SAT may invoke this on a native worker thread. Use its own session.
+            def first_solution(fingerprint, solution):
+                with job.guard, app.app_context():
+                    job.control.check()
+                    saving = time.monotonic()
+                    reason = "自動生成（勤務グループ一時緩和）" if job.staffing_group_relaxation_items else "自動生成（初回成立版）"
+                    version = _save_candidate(job, fingerprint, solution, reason)
+                    job.control.initial = solution.assignments
+                    job.control.preview = {"version": version, "objective": solution.objective,
+                                           "fingerprint": fingerprint,
+                                           "save_seconds": round(time.monotonic() - saving, 3)}
+
+            job.control.first_solution = first_solution
+            token = active_search.set(job.control)
             result = generate_schedule(
                 job.period_id,
                 time_limit_seconds=job.max_seconds,
@@ -303,6 +324,8 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                         else "条件を満たす勤務表を生成できませんでした。生成不能診断を実行してください。"
                     )
                 _finish_failed(job, result)
+        except SearchStopped:
+            _finish_failed(job, {"status": "CANCELLED", "message": "探索を停止しました。"})
         except Exception as error:
             _finish_failed(
                 job,
@@ -312,6 +335,43 @@ def _run_generation_job(app: Flask, job_id: str) -> None:
                     "errors": [f"{type(error).__name__}: {error}"],
                 },
             )
+
+
+        finally:
+            if "token" in locals():
+                active_search.reset(token)
+            job.control.first_solution = None
+            job.control.initial = {}
+
+
+def _save_candidate(job, fingerprint, solution, reason, base_id=None):
+    from sqlalchemy import select, text
+    from shift_planner.models import ScheduleVersion
+    from shift_planner.services.solver import _save_result
+
+    session = get_session()
+    session.execute(text("BEGIN IMMEDIATE"))
+    context = load_context(session, job.period_id, staffing_group_relaxations=job.staffing_group_relaxations)
+    latest = session.scalar(select(ScheduleVersion.id).where(
+        ScheduleVersion.period_id == job.period_id
+    ).order_by(ScheduleVersion.version_number.desc()).limit(1))
+    if context.input_fingerprint != fingerprint or (base_id and base_id != latest):
+        raise ValueError("設定または保存版が変わったため、再生成してください。")
+    job.control.check()
+    return _save_result(context, solution, reason, relaxations=job.staffing_group_relaxation_items).to_dict()
+
+
+def adopt_improvement(job, base_id):
+    with job.guard:
+        control = job.control
+        if (job.status != "succeeded" or control.stopped.is_set() or not control.improvement
+                or not base_id or base_id != control.preview["version"]["id"]):
+            raise ValueError("採用可能な改善案がありません。")
+        version = _save_candidate(job, control.preview["fingerprint"], control.improvement,
+                                  "自動生成（改善版）", base_id)
+        control.improvement = None
+        job.result["improvement_available"] = False
+        return version
 
 
 def start_generation_job(
@@ -324,7 +384,8 @@ def start_generation_job(
 ) -> GenerationJob:
     with _jobs_lock:
         for job in _jobs.values():
-            if job.period_id == period_id and job.status in RUNNING_STATUSES:
+            if (job.period_id == period_id and job.status in RUNNING_STATUSES
+                    and not job.control.stopped.is_set()):
                 job.existing = True
                 return job
         job = GenerationJob(

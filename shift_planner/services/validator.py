@@ -10,8 +10,15 @@ from sqlalchemy.orm import selectinload
 from shift_planner.db import get_session
 from shift_planner.domain import AssignmentSource, EmploymentType, RequestType, ShiftCategory
 from shift_planner.models import ScheduleVersion
+from shift_planner.services.half_day_policy import (
+    AUTO_HALF_HOLIDAY_CODES,
+    MAX_HALF_HOLIDAY_ASSIGNMENTS,
+    auto_half_holiday_limit,
+)
+from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
+    is_weekday_default_shift_request,
 )
 from shift_planner.services.request_staffing import request_only_staffing_minimums
 from shift_planner.services.restrictions import (
@@ -20,7 +27,6 @@ from shift_planner.services.restrictions import (
     is_shift_allowed,
     shift_restriction_reasons,
 )
-from shift_planner.services.shift_helpers import is_extra_early_shift
 from shift_planner.services.scheduling_context import (
     SchedulingInputError,
     employee_can_cover_part_replacement,
@@ -30,15 +36,7 @@ from shift_planner.services.scheduling_context import (
     protected_non_work_shift_ids_by_date,
     start_post_night_requests,
 )
-
-
-AUTO_HALF_HOLIDAY_CODES = {
-    "EARLY_REST",
-    "REST_EARLY",
-    "SHIFT_EARLY_REST",
-    "SHIFT_REST_EARLY",
-}
-MAX_HALF_HOLIDAY_ASSIGNMENTS = 2
+from shift_planner.services.shift_helpers import is_extra_early_shift
 
 
 def _group_credited_shift_ids_by_date(context: Any) -> dict[date, set[str]]:
@@ -125,7 +123,7 @@ def validate_assignment_map(
             setting.holiday_target_units,
         )
         if (
-            employee.employment_type != EmploymentType.PART_TIME
+            enforces_holiday_target(employee)
             and holiday_units != holiday_target_units
         ):
             errors.append(
@@ -207,9 +205,12 @@ def validate_assignment_map(
             explicit_request = is_explicit_shift_request(request_item, shift_id)
             pattern = context.part_patterns.get((employee.id, target_date.weekday()))
             part_weekly_default = (
-                pattern is not None
-                and (employee.id, target_date) not in context.part_default_suppressions
-                and pattern.shift_type_id == shift_id
+                is_weekday_default_shift_request(request_item, shift_id)
+                or (
+                    pattern is not None
+                    and (employee.id, target_date) not in context.part_default_suppressions
+                    and pattern.shift_type_id == shift_id
+                )
             )
             if (
                 shift.request_only
@@ -232,6 +233,7 @@ def validate_assignment_map(
                     phase=5,
                     request_mode=explicit_request,
                     ignore_employee_bans=explicit_request,
+                    ignore_floor_restriction=explicit_request,
                 )
             ):
                 reasons = shift_restriction_reasons(
@@ -242,6 +244,7 @@ def validate_assignment_map(
                     phase=5,
                     request_mode=explicit_request,
                     ignore_employee_bans=explicit_request,
+                    ignore_floor_restriction=explicit_request,
                 )
                 reason_text = "、".join(item.reason for item in reasons) or "現在の配置条件"
                 errors.append(
@@ -319,6 +322,7 @@ def validate_assignment_map(
                 f"上限は{MAX_HALF_HOLIDAY_ASSIGNMENTS}件です"
             )
         if not employee.can_auto_half_day:
+            auto_half_dates = []
             for target_date, shift_id in employee_assignments.items():
                 shift = shifts[shift_id]
                 source = assignment_sources.get((employee.id, target_date))
@@ -331,9 +335,16 @@ def validate_assignment_map(
                         AssignmentSource.MANUAL,
                         AssignmentSource.FIXED,
                     }
+                    and not is_explicit_shift_request(
+                        context.requests.get((employee.id, target_date)), shift_id
+                    )
+                    and context.fixed_assignments.get((employee.id, target_date)) != shift_id
                 ):
+                    auto_half_dates.append(target_date)
+            if len(auto_half_dates) > auto_half_holiday_limit(context, employee):
+                for target_date in auto_half_dates:
                     errors.append(
-                        f"{employee.name}の{target_date.isoformat()}に半日出勤が自動配置されています"
+                        f"{employee.name}の{target_date.isoformat()}に許可範囲外の半日出勤が自動配置されています"
                     )
 
         if employee.employment_type == EmploymentType.FULL_TIME:
@@ -396,7 +407,7 @@ def validate_assignment_map(
                 errors.append(f"{employee.name}の{day1.isoformat()}が正しい明け勤務ではありません")
             if day2 in employee_assignments:
                 day2_shift = shifts[employee_assignments[day2]]
-                if day2_shift.category == ShiftCategory.REST:
+                if day2_shift.category in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}:
                     continue
                 request_item = context.requests.get((employee.id, day2))
                 allowed_requested = (
@@ -418,13 +429,28 @@ def validate_assignment_map(
                 ):
                     errors.append(f"{employee.name}の明け出勤後が公休ではありません")
 
+        previous_night = context.previous_assignments.get(
+            (employee.id, context.period.start_date - timedelta(days=2))
+        )
+        start_shift = shifts.get(employee_assignments.get(context.period.start_date))
+        if (
+            previous_night
+            and previous_night.shift_type.category == ShiftCategory.NIGHT
+            and start_shift
+            and start_shift.category not in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}
+        ):
+            errors.append(
+                f"{employee.name} {context.period.start_date.isoformat()}: "
+                "前期間の夜勤2日後は公休または有休が必要です"
+            )
+
         boundary_shift_id = boundary_post_nights.get((employee.id, context.period.start_date))
         if boundary_shift_id and employee_assignments.get(context.period.start_date) == boundary_shift_id:
             day2 = context.period.start_date + timedelta(days=1)
             day3 = context.period.start_date + timedelta(days=2)
             if day2 in employee_assignments:
                 day2_shift = shifts[employee_assignments[day2]]
-                if day2_shift.category != ShiftCategory.REST:
+                if day2_shift.category not in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}:
                     request_item = context.requests.get((employee.id, day2))
                     allowed_requested = (
                         employee.can_after_night_work

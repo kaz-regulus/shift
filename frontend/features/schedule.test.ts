@@ -12,6 +12,7 @@ import {
   employeesForSavedVersion,
   isRequestValueHighlighted,
   requestMatchesShift,
+  requestCellFromValue,
   savedVersionEmployeeLabel
 } from "./schedule";
 
@@ -372,9 +373,31 @@ describe("daily shift counts", () => {
     expect(source).toContain("/api/generation-jobs/");
     expect(source).toContain("progress_percent");
     expect(source).toContain("generationPerformanceText");
+    expect(html).toContain('id="adopt-improvement"');
+    expect(source).toContain("this.generationJobId !== jobId");
+    expect(source).toContain("if (status.dirty) this.invalidateSearches()");
+    expect(source).toContain("version_id: this.initialVersionId");
     expect(source).toContain("worker_count");
     expect(source).toContain("selectedGenerationRelaxations");
     expect(source).toContain("staffing_group_relaxations: staffingGroupRelaxations");
+  });
+
+  it("always renders verified diagnostic repair options with evidence", () => {
+    const source = readFileSync("frontend/features/schedule.ts", "utf8");
+
+    expect(source).toContain("result.repair_options?.length");
+    expect(source).toContain("/diagnostic-jobs");
+    expect(source).toContain("if (epoch !== this.diagnosticEpoch) return");
+    expect(source).toContain("追加案を探索中");
+    expect(source).toContain("result.repair_options.filter((option) => option.verified)");
+    expect(source).toContain("対処: ${escapeHtml(issue.suggestion)}");
+    expect(source).toContain("result.diagnostic_stats.combination_probes");
+    expect(source).toContain("検証済み修正案");
+    expect(source).toContain("根拠:");
+    expect(source).toContain("影響:");
+    expect(source).not.toContain(
+      "!diagnosticHtml && !recommendationHtml && (result.suggestions || []).length"
+    );
   });
 });
 
@@ -475,6 +498,20 @@ describe("absence dialog", () => {
 });
 
 describe("request highlights", () => {
+  it("renders a weekday default as a visible request cell", () => {
+    const day = shift("day", "○", 1);
+
+    expect(requestCellFromValue("shift:day", [day])).toMatchObject({
+      value: "shift:day",
+      display: "○",
+      className: "shift-EARLY"
+    });
+    expect(requestCellFromValue("request:OFF", [day])).toMatchObject({
+      value: "request:OFF",
+      display: "休"
+    });
+  });
+
   it("does not auto-select an old version after request save", () => {
     const source = readFileSync("frontend/features/schedule.ts", "utf8");
 

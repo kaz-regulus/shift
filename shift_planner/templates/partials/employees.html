@@ -152,11 +152,12 @@
             <label class="checkbox-row"><input id="employee-can-extra-early" type="checkbox">バイト早出を許可</label>
             <label class="checkbox-row"><input id="employee-can-auto-half-day" type="checkbox">半日出勤の自動生成を許可</label>
             <label class="checkbox-row"><input id="employee-excluded-from-staffing-count" type="checkbox">必須人数にカウントしない</label>
+            <label class="checkbox-row"><input id="employee-ignore-holiday-target" type="checkbox">公休数を生成条件にしない</label>
           </div>
           <div class="mt-3 grid grid-cols-2 gap-2">
             <label>バイト早出最大<input id="employee-extra-early-max" type="number" min="1" class="field-input"></label>
             <label>最大連勤<input id="employee-max-consecutive" type="number" min="1" max="14" class="field-input" placeholder="期間既定"></label>
-            <label>既定公休<input id="employee-default-holiday" type="number" min="0" max="31" step="0.5" class="field-input"><span class="block text-xs text-slate-500">パート職員は生成時に公休日数の完全一致へ使いません。</span></label>
+            <label>既定公休<input id="employee-default-holiday" type="number" min="0" max="31" step="0.5" class="field-input"><span class="block text-xs text-slate-500">パート職員、または「公休数を生成条件にしない」がONの職員は完全一致の対象外です。</span></label>
             <label>既定有休<input id="employee-default-paid" type="number" min="0" max="31" step="0.5" class="field-input"></label>
           </div>
         </section>

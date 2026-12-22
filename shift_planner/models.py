@@ -76,6 +76,7 @@ class Employee(Base, TimestampMixin):
     can_auto_half_day: Mapped[bool] = mapped_column(Boolean, default=True)
     can_cross_floor_support: Mapped[bool] = mapped_column(Boolean, default=False)
     excluded_from_staffing_count: Mapped[bool] = mapped_column(Boolean, default=False)
+    ignore_holiday_target: Mapped[bool] = mapped_column(Boolean, default=False)
     default_holiday_target_units: Mapped[int] = mapped_column(Integer, default=0)
     default_paid_leave_target_units: Mapped[int] = mapped_column(Integer, default=0)
 
@@ -143,6 +144,7 @@ class Employee(Base, TimestampMixin):
             "can_auto_half_day": self.can_auto_half_day,
             "can_cross_floor_support": self.can_cross_floor_support,
             "excluded_from_staffing_count": self.excluded_from_staffing_count,
+            "ignore_holiday_target": self.ignore_holiday_target,
             "default_holiday_target_units": self.default_holiday_target_units,
             "default_paid_leave_target_units": self.default_paid_leave_target_units,
         }

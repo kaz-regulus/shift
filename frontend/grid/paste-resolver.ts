@@ -105,7 +105,8 @@ function belongsToEmployee(
   if (shift.floor === "NONE" || shift.floor === "COMMON") return true;
   if (employee.primary_floor === "COMMON") return true;
   if (shift.floor === employee.primary_floor) return true;
-  return mode === "schedule" && employee.can_cross_floor_support;
+  if (mode === "request") return true;
+  return employee.can_cross_floor_support;
 }
 
 function isAllowedForEmployee(

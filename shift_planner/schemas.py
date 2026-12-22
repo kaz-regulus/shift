@@ -38,6 +38,7 @@ class EmployeePayload(ApiModel):
     can_auto_half_day: bool = True
     can_cross_floor_support: bool = False
     excluded_from_staffing_count: bool = False
+    ignore_holiday_target: bool = False
     default_holiday_target_units: int = Field(default=0, ge=0, le=62)
     default_paid_leave_target_units: int = Field(default=0, ge=0, le=62)
 

@@ -476,6 +476,7 @@ def parse_initial_settings(source: Path | BinaryIO) -> ParsedInitialSettings:
                 "can_auto_half_day": (
                     True if "can_auto_half_day" not in row else _bool(row.get("can_auto_half_day"))
                 ),
+                "ignore_holiday_target": _bool(row.get("ignore_holiday_target")),
                 "can_cross_floor_support": _bool(row.get("can_cross_floor_support")),
                 "default_holiday_target_units": _int(
                     row.get("default_holiday_target_units"), 0
@@ -890,6 +891,7 @@ def export_current_initial_settings(session: Session, target_path: Path) -> Path
             "can_extra_early",
             "extra_early_max",
             "can_auto_half_day",
+            "ignore_holiday_target",
             "can_cross_floor_support",
             "default_holiday_target_units",
             "default_paid_leave_target_units",
@@ -910,6 +912,7 @@ def export_current_initial_settings(session: Session, target_path: Path) -> Path
                 employee.can_extra_early,
                 employee.extra_early_max,
                 employee.can_auto_half_day,
+                employee.ignore_holiday_target,
                 employee.can_cross_floor_support,
                 employee.default_holiday_target_units,
                 employee.default_paid_leave_target_units,

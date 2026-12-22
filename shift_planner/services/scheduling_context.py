@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any
 
@@ -77,6 +77,9 @@ class SchedulingContext:
     manual_fixed_assignments: set[tuple[str, date]]
     holiday_target_overrides: dict[str, int]
     input_fingerprint: str
+    # Diagnostic probes can suppress only the derived ③/④ absence replacement
+    # without changing the underlying requests or employee defaults.
+    part_replacement_exclusions: set[tuple[str, date]] = field(default_factory=set)
 
     @property
     def shifts_by_id(self) -> dict[str, ShiftType]:
@@ -261,6 +264,18 @@ class PartReplacementRequirement:
     required_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class PartReplacementSource:
+    employee_id: str
+    employee_name: str
+    target_date: date
+    marker: str
+    expected_shift_type_id: str
+    replacement_shift_type_id: str
+    request_type: RequestType | None
+    requested_shift_type_id: str | None
+
+
 def date_range(start: date, end: date) -> list[date]:
     return [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
 
@@ -404,13 +419,26 @@ def _replacement_for_default(
     )
 
 
-def part_replacement_requirements(context: SchedulingContext) -> list[PartReplacementRequirement]:
-    missing_part_additions: dict[tuple[date, str, str], int] = {}
+def part_replacement_sources(context: SchedulingContext) -> list[PartReplacementSource]:
+    sources: list[PartReplacementSource] = []
+    present_markers: set[tuple[date, str]] = set()
     shifts_by_id = context.shifts_by_id
     for employee in context.employees:
         for target_date in context.dates:
             if not employee.is_available(target_date):
                 continue
+            if (employee.id, target_date) in context.part_replacement_exclusions:
+                continue
+            request_item = context.requests.get((employee.id, target_date))
+            if (
+                request_item
+                and request_item.request_type == RequestType.SHIFT
+                and request_item.shift_type_id
+            ):
+                requested_shift = shifts_by_id.get(request_item.shift_type_id)
+                requested_marker = _part_marker(requested_shift) if requested_shift else None
+                if requested_marker and not employee.excluded_from_staffing_count:
+                    present_markers.add((target_date, requested_marker))
             default_shift_id: str | None = None
             expected_shift_id: str | None = None
             expected_replacement_shift_id: str | None = None
@@ -433,7 +461,6 @@ def part_replacement_requirements(context: SchedulingContext) -> list[PartReplac
                     expected_replacement_shift_id = pattern.replacement_shift_type_id
             else:
                 default_replacement_shift_id = None
-            request_item = context.requests.get((employee.id, target_date))
             expected_part_is_working = bool(expected_shift_id and not request_item)
             if (
                 request_item
@@ -451,13 +478,52 @@ def part_replacement_requirements(context: SchedulingContext) -> list[PartReplac
                         request_item.shift_type_id == expected_shift_id
                         or (expected_marker is not None and expected_marker == request_marker)
                     )
-            if expected_replacement_shift_id and not expected_part_is_working:
+            if expected_replacement_shift_id:
                 expected_shift = shifts_by_id.get(expected_shift_id) if expected_shift_id else None
                 expected_marker = _part_marker(expected_shift) if expected_shift else None
                 if not expected_marker:
                     continue
-                key = (target_date, expected_marker, expected_replacement_shift_id)
-                missing_part_additions[key] = missing_part_additions.get(key, 0) + 1
+                if expected_part_is_working and not employee.excluded_from_staffing_count:
+                    present_markers.add((target_date, expected_marker))
+                    continue
+                sources.append(
+                    PartReplacementSource(
+                        employee_id=employee.id,
+                        employee_name=employee.name,
+                        target_date=target_date,
+                        marker=expected_marker,
+                        expected_shift_type_id=expected_shift_id or "",
+                        replacement_shift_type_id=expected_replacement_shift_id,
+                        request_type=request_item.request_type if request_item else None,
+                        requested_shift_type_id=(
+                            request_item.shift_type_id if request_item else None
+                        ),
+                    )
+                )
+
+    # ③/④ replacement is needed only when nobody is actually assigned to that
+    # marker on the date. Another employee's ③/④ request or default covers it.
+    return sorted(
+        (
+            source
+            for source in sources
+            if (source.target_date, source.marker) not in present_markers
+        ),
+        key=lambda item: (item.target_date, item.marker, item.employee_name, item.employee_id),
+    )
+
+
+def part_replacement_requirements(context: SchedulingContext) -> list[PartReplacementRequirement]:
+    missing_part_additions: dict[tuple[date, str, str], int] = {}
+    for source in part_replacement_sources(context):
+        key = (
+            source.target_date,
+            source.marker,
+            source.replacement_shift_type_id,
+        )
+        # One replacement covers the absence of the date/floor marker itself;
+        # it is not multiplied by the number of absent default employees.
+        missing_part_additions[key] = 1
 
     return [
         PartReplacementRequirement(
@@ -738,6 +804,33 @@ def load_context(
         for employee in employees
         for item in employee.part_nth_weekday_defaults
     }
+    # PART_DEFAULT rows are snapshots created when a period is made. Rebuild them
+    # from the current employee defaults so later edits also affect existing periods.
+    requests = {
+        key: item
+        for key, item in requests.items()
+        if item.source != "PART_DEFAULT"
+    }
+    for employee in employees:
+        for target_date in dates:
+            key = (employee.id, target_date)
+            if key in requests or not employee.is_available(target_date):
+                continue
+            default = part_nth_weekday_defaults.get(
+                (employee.id, nth_weekday_in_month(target_date), target_date.weekday())
+            )
+            if default is None:
+                default = part_weekly_defaults.get((employee.id, target_date.weekday()))
+            if default is None or default.request_type is None:
+                continue
+            requests[key] = ShiftRequest(
+                period_id=period.id,
+                employee_id=employee.id,
+                target_date=target_date,
+                request_type=default.request_type,
+                shift_type_id=default.shift_type_id,
+                source="PART_DEFAULT",
+            )
     part_default_suppressions = {
         (employee.id, target_date)
         for employee in employees

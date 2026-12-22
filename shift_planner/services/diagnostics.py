@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from collections import Counter
 from dataclasses import replace
@@ -10,16 +11,23 @@ from typing import Any
 from shift_planner.db import get_session
 from shift_planner.domain import RequestType, SolverStatus
 from shift_planner.services.period_settings import ensure_period_employee_settings
+from shift_planner.services.search_control import active_search, publish, publish_repair
 from shift_planner.services.precheck import precheck_context, suggestions_from_precheck
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
 )
 from shift_planner.services.restrictions import is_explicit_shift_request, is_shift_allowed
-from shift_planner.services.scheduling_context import SchedulingInputError, load_context
-from shift_planner.services.solver import solve_with_relief_stages
+from shift_planner.services.scheduling_context import (
+    SchedulingInputError,
+    load_context,
+    part_replacement_sources,
+)
+from shift_planner.services.simultaneous_staffing import simultaneous_staffing_summary
+from shift_planner.services.solver import solve_context
+from shift_planner.services.diagnostic_repairs import PAID_REQUEST, changed_context, staffing_excess_issues, probe_repairs
+from shift_planner.services.validator import validate_assignment_map
 
-
-DIAGNOSTIC_TIME_LIMIT_SECONDS = 30.0
+DIAGNOSTIC_TIME_LIMIT_SECONDS = 300.0
 REQUEST_REQUIRED_CODES = {
     "EARLY_REST",
     "REST_EARLY",
@@ -38,6 +46,37 @@ def _candidate_shifts(context: Any, employee_id: str, target_date: date) -> list
         if is_shift_allowed(context, employee, target_date, shift, request_mode=True):
             candidates.append(shift.id)
     return candidates
+
+
+def _ordered_candidate_shifts(
+    context: Any,
+    employee_id: str,
+    target_date: date,
+    current_shift_id: str | None,
+) -> list[str | None]:
+    """Return diagnostic alternatives with intent-preserving shifts first."""
+    candidates = _candidate_shifts(context, employee_id, target_date)
+    current_shift = context.shifts_by_id.get(current_shift_id) if current_shift_id else None
+
+    def priority(shift_id: str | None) -> tuple[int, int, str]:
+        if shift_id is None:
+            return (0, 0, "")
+        shift = context.shifts_by_id.get(shift_id)
+        if shift is None:
+            return (5, 0, shift_id)
+        same_category = current_shift is not None and shift.category == current_shift.category
+        same_floor = current_shift is not None and shift.floor == current_shift.floor
+        if same_category and same_floor:
+            group = 1
+        elif same_category:
+            group = 2
+        elif same_floor:
+            group = 3
+        else:
+            group = 4
+        return (group, int(getattr(shift, "display_order", 0)), shift.id)
+
+    return sorted(candidates, key=priority)
 
 
 def _safe_symbol(context: Any, shift_id: str) -> str:
@@ -68,8 +107,461 @@ def _run_probe(context: Any, *, started: float, limit_seconds: float, seconds: f
     remaining = _remaining_seconds(started, limit_seconds)
     if remaining <= 1:
         return False
-    result = solve_with_relief_stages(context, time_limit_seconds=min(seconds, remaining))
-    return _is_feasible_status(result.status)
+    # Diagnosis only needs a feasible solution. Starting directly from the most
+    # permissive phase avoids spending the whole diagnostic budget in phase 1.
+    result = solve_context(
+        context,
+        phase=5,
+        time_limit_seconds=min(seconds, remaining),
+        optimize=False,
+    )
+    return _is_feasible_status(result.status) and not validate_assignment_map(
+        context, result.assignments, result.extra_early
+    )[0]
+
+
+def _is_explicit_request(request_item: Any) -> bool:
+    return str(getattr(request_item, "source", "")).upper() in {"UI", "EXCEL"}
+
+
+def _request_conflict_item(context: Any, key: tuple[str, date], request_item: Any) -> dict[str, Any]:
+    employee = next((item for item in context.employees if item.id == key[0]), None)
+    return {
+        "employee_id": key[0],
+        "employee_name": employee.name if employee else key[0],
+        "target_date": key[1].isoformat(),
+        "request_type": request_item.request_type.value,
+        "shift_type_id": request_item.shift_type_id,
+        "shift_symbol": _request_label(context, request_item),
+    }
+
+
+def _explicit_request_conflict_diagnostic(
+    context: Any,
+    *,
+    started: float,
+    limit_seconds: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
+    explicit = sorted(
+        (
+            (key, request_item)
+            for key, request_item in context.requests.items()
+            if _is_explicit_request(request_item)
+        ),
+        key=lambda item: (item[0][1], item[0][0]),
+    )
+    if not explicit or _remaining_seconds(started, limit_seconds) <= 2:
+        return [], [], [], _remaining_seconds(started, limit_seconds) <= 1
+
+    explicit_keys = {key for key, _ in explicit}
+    repair_reserve_seconds = min(120.0, max(10.0, limit_seconds * 0.4))
+    without_explicit = replace(
+        context,
+        requests={
+            key: request_item
+            for key, request_item in context.requests.items()
+            if key not in explicit_keys
+        },
+    )
+    checked = [{
+        "type": "EXPLICIT_REQUEST_SET",
+        "request_count": len(explicit),
+        "message": f"明示希望{len(explicit)}件を診断上だけ外した場合の生成可否を確認",
+    }]
+    if not _run_probe(
+        without_explicit,
+        started=started,
+        limit_seconds=limit_seconds,
+        seconds=12,
+    ):
+        return [], [], checked, _remaining_seconds(started, limit_seconds) <= 1
+
+    # The whole explicit set is now proven to participate in the conflict. Probe
+    # calendar blocks next so the UI can point to a concrete period instead of
+    # returning only a timeout message.
+    dates = list(context.dates)
+    chunk_size = max(1, math.ceil(len(dates) / 4))
+    windows = [dates[index:index + chunk_size] for index in range(0, len(dates), chunk_size)]
+    def probe_window(window: list[date]) -> bool:
+        if _remaining_seconds(started, limit_seconds) <= 2:
+            return False
+        window_dates = set(window)
+        window_keys = {key for key in explicit_keys if key[1] in window_dates}
+        if not window_keys:
+            return False
+        probe_context = replace(
+            context,
+            requests={
+                key: request_item
+                for key, request_item in context.requests.items()
+                if key not in window_keys
+            },
+        )
+        checked.append({
+            "type": "EXPLICIT_REQUEST_WINDOW",
+            "start_date": window[0].isoformat(),
+            "end_date": window[-1].isoformat(),
+            "request_count": len(window_keys),
+            "message": (
+                f"{window[0].isoformat()}〜{window[-1].isoformat()}の"
+                f"明示希望{len(window_keys)}件を診断上だけ外した場合の生成可否を確認"
+            ),
+        })
+        return _run_probe(
+            probe_context,
+            started=started,
+            limit_seconds=limit_seconds,
+            seconds=8,
+        )
+
+    verified_window: list[date] | None = None
+    for window in windows:
+        if probe_window(window):
+            verified_window = window
+            break
+
+    # Narrow a verified calendar block further. If neither half works on its
+    # own, the conflict genuinely spans both halves and the current block is
+    # the smallest verified range found within the diagnosis budget.
+    while verified_window and len(verified_window) > 1:
+        midpoint = math.ceil(len(verified_window) / 2)
+        halves = [verified_window[:midpoint], verified_window[midpoint:]]
+        narrowed = next((half for half in halves if half and probe_window(half)), None)
+        if narrowed is None:
+            break
+        verified_window = narrowed
+
+    verified_keys: set[tuple[str, date]] | None = None
+    if verified_window:
+        window_dates = set(verified_window)
+        verified_keys = {key for key in explicit_keys if key[1] in window_dates}
+        # Greedily restore requests while the model remains feasible. This
+        # produces a compact, verified set to review without changing the DB.
+        for key in sorted(verified_keys, key=lambda item: (item[1], item[0])):
+            if (
+                len(verified_keys) <= 1
+                or _remaining_seconds(started, limit_seconds) <= repair_reserve_seconds
+            ):
+                break
+            trial_keys = verified_keys - {key}
+            probe_context = replace(
+                context,
+                requests={
+                    request_key: request_item
+                    for request_key, request_item in context.requests.items()
+                    if request_key not in trial_keys
+                },
+            )
+            checked.append({
+                "type": "EXPLICIT_REQUEST_REDUCTION",
+                "request_count": len(trial_keys),
+                "message": f"競合候補を{len(trial_keys)}件へ絞った場合の生成可否を確認",
+            })
+            if _run_probe(
+                probe_context,
+                started=started,
+                limit_seconds=limit_seconds,
+                seconds=6,
+            ):
+                verified_keys = trial_keys
+
+    conflict_rows = explicit
+    scope_message = "明示希望をすべて外すと生成可能になることを確認しました。"
+    confidence = "HIGH"
+    if verified_window:
+        window_dates = set(verified_window)
+        conflict_rows = [
+            item
+            for item in explicit
+            if item[0][1] in window_dates
+            and (verified_keys is None or item[0] in verified_keys)
+        ]
+        scope_message = (
+            f"{verified_window[0].isoformat()}〜{verified_window[-1].isoformat()}の"
+            f"表示した明示希望{len(conflict_rows)}件だけを外すと"
+            "生成可能になることを確認しました。"
+        )
+    else:
+        confidence = "MEDIUM"
+
+    request_conflicts = [
+        _request_conflict_item(context, key, request_item)
+        for key, request_item in conflict_rows
+    ]
+    issue = {
+        "code": "EXPLICIT_REQUEST_COMBINATION_CONFLICT",
+        "severity": "ERROR",
+        "confidence": confidence,
+        "category": "強い候補",
+        "title": "複数の勤務希望が期間全体の制約と競合しています",
+        "message": (
+            f"{scope_message} 競合する制約の種類までは特定できていません。"
+        ),
+        "request_conflicts": request_conflicts,
+        "suggestion": "表示した希望を複数件見直して再生成してください。希望は診断によって変更されていません。",
+    }
+    recommendation = {
+        "code": "REVIEW_EXPLICIT_REQUEST_COMBINATION",
+        "title": "表示された期間の勤務希望を見直す",
+        "message": issue["suggestion"],
+    }
+    return [issue], [recommendation], checked, _remaining_seconds(started, limit_seconds) <= 1
+
+
+def _verified_request_repairs(
+    context: Any,
+    *,
+    started: float,
+    limit_seconds: float,
+    request_keys: set[tuple[str, date]] | None = None,
+    max_options: int = 3,
+) -> tuple[list[dict[str, Any]], dict[str, int], bool]:
+    """Find request changes that are proven feasible without mutating the context."""
+    requests = sorted(
+        (
+            (key, request_item)
+            for key, request_item in context.requests.items()
+            if _is_explicit_request(request_item)
+            and (request_keys is None or key in request_keys)
+            and key not in getattr(context, "fixed_assignments", {})
+        ),
+        key=lambda item: (item[0][1], item[0][0]),
+    )
+    shifts = context.shifts_by_id
+    employees = {item.id: item for item in context.employees}
+    candidates_by_request: list[
+        tuple[tuple[str, date], list[str | None]]
+    ] = []
+    for key, request_item in requests:
+        current_shift_id = (
+            request_item.shift_type_id
+            if request_item.request_type == RequestType.SHIFT
+            else None
+        )
+        alternatives = [
+            candidate
+            for candidate in _ordered_candidate_shifts(
+                context,
+                key[0],
+                key[1],
+                current_shift_id,
+            )
+            if not (
+                request_item.request_type == RequestType.SHIFT
+                and candidate == request_item.shift_type_id
+            )
+        ]
+        if request_item.request_type == RequestType.OFF:
+            alternatives.insert(0, PAID_REQUEST)
+        candidates_by_request.append((key, alternatives))
+
+    # Check every conflicting request at the same priority before moving to less
+    # similar shifts. This prevents one employee with many shifts from consuming
+    # the whole diagnostic budget.
+    candidate_changes: list[tuple[tuple[str, date], str | None]] = []
+    max_alternatives = max(
+        (len(alternatives) for _, alternatives in candidates_by_request),
+        default=0,
+    )
+    for index in range(max_alternatives):
+        for key, alternatives in candidates_by_request:
+            if index < len(alternatives):
+                candidate_changes.append((key, alternatives[index]))
+
+    stats = {
+        "requests_considered": len(requests),
+        "alternatives_considered": len(candidate_changes),
+        "single_probes": 0,
+        "combination_probes": 0,
+    }
+
+    def test_changes(changes: list[tuple[tuple[str, date], str | None]]) -> bool:
+        remaining = _remaining_seconds(started, limit_seconds)
+        if remaining <= 1:
+            return False
+        control = active_search.get()
+        if control:
+            control.check()
+            if frozenset(changes) in control.tested:
+                return False
+        trial, _ = changed_context(context, dict(changes))
+        result = solve_context(
+            trial,
+            phase=5,
+            time_limit_seconds=min(5.0, remaining),
+            optimize=False,
+        )
+        return _is_feasible_status(result.status) and not validate_assignment_map(
+            trial, result.assignments, result.extra_early
+        )[0]
+
+    def render_option(
+        changes: list[tuple[tuple[str, date], str | None]],
+    ) -> dict[str, Any]:
+        rendered: list[dict[str, Any]] = []
+        for key, candidate in changes:
+            request_item = context.requests[key]
+            rendered.append(
+                {
+                    "employee_id": key[0],
+                    "employee_name": employees[key[0]].name,
+                    "target_date": key[1].isoformat(),
+                    "from": _request_label(context, request_item),
+                    "to_shift_type_id": None if candidate == PAID_REQUEST else candidate,
+                    "to_request_type": "PAID_LEAVE" if candidate == PAID_REQUEST else "SHIFT" if candidate else None,
+                    "to": "有休" if candidate == PAID_REQUEST else shifts[candidate].symbol if candidate else "希望なし（曜日既定があれば既定に戻す）",
+                }
+            )
+        count = len(rendered)
+        _, adjustments = changed_context(context, dict(changes))
+        paid_impact = " / ".join(
+            f"{employees[item['employee_id']].name}の有休目標 {item['from_units']/2:g}→{item['to_units']/2:g}日"
+            for item in adjustments
+        )
+        return {
+            "verified": True,
+            "scope": "ALL_CONSTRAINTS",
+            "validation_errors": [],
+            "paid_leave_adjustments": adjustments,
+            "changes": rendered,
+            "reason": "表示した変更を一時適用した診断用生成で、全制約を満たすことを確認しました。",
+            "resolved_issue_codes": ["EXPLICIT_REQUEST_COMBINATION_CONFLICT"],
+            "impact": f"勤務希望{count}件を変更します。保存データは診断では変更していません。" + paid_impact,
+            "message": f"この{count}件を変更すると生成可能です。",
+        }
+
+    options: list[dict[str, Any]] = []
+    for change in candidate_changes:
+        if len(options) >= max_options or _remaining_seconds(started, limit_seconds) <= 1:
+            break
+        stats["single_probes"] += 1
+        if test_changes([change]):
+            options.append(render_option([change]))
+            publish_repair(options[-1])
+
+    # Pair probes are deliberately limited to the compact conflict set. Continue
+    # until a verified option is found or the shared diagnostic budget expires.
+    if len(options) < max_options:
+        for left, right in itertools.combinations(candidate_changes, 2):
+            if len(options) >= max_options or _remaining_seconds(started, limit_seconds) <= 1:
+                break
+            if left[0] == right[0]:
+                continue
+            stats["combination_probes"] += 1
+            if test_changes([left, right]):
+                options.append(render_option([left, right]))
+                publish_repair(options[-1])
+
+    timed_out = bool(candidate_changes) and len(options) < max_options and _remaining_seconds(started, limit_seconds) <= 1
+    return options, stats, timed_out
+
+
+def _part_replacement_diagnostic(
+    context: Any,
+    *,
+    started: float,
+    limit_seconds: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
+    sources = part_replacement_sources(context)
+    if not sources:
+        return [], [], [], False
+
+    by_employee: dict[str, list[Any]] = {}
+    for source in sources:
+        by_employee.setdefault(source.employee_id, []).append(source)
+
+    checked: list[dict[str, Any]] = []
+    employees = {employee.id: employee for employee in context.employees}
+    ordered = sorted(
+        by_employee.items(),
+        key=lambda item: (-len(item[1]), employees[item[0]].name, item[0]),
+    )
+    for employee_id, employee_sources in ordered:
+        details = []
+        for source in sorted(employee_sources, key=lambda item: item.target_date):
+            request_item = context.requests.get((employee_id, source.target_date))
+            details.append(
+                {
+                    "target_date": source.target_date.isoformat(),
+                    "default_shift_symbol": _safe_symbol(
+                        context, source.expected_shift_type_id
+                    ),
+                    "replacement_shift_symbol": _safe_symbol(
+                        context, source.replacement_shift_type_id
+                    ),
+                    "request_label": (
+                        _request_label(context, request_item)
+                        if request_item is not None
+                        else "別勤務"
+                    ),
+                }
+            )
+
+        employee = employees[employee_id]
+        checked.append(
+            {
+                "type": "PART_REPLACEMENT",
+                "employee_id": employee_id,
+                "employee_name": employee.name,
+                "replacement_count": len(details),
+                "replacement_dates": details,
+                "message": (
+                    f"{employee.name}: ③/④の既定勤務が不在になる日が"
+                    f"{len(details)}日あり、遅F補充が派生します。"
+                ),
+            }
+        )
+
+        if _remaining_seconds(started, limit_seconds) <= 2:
+            return [], [], checked, True
+
+        exclusions = {
+            (source.employee_id, source.target_date) for source in employee_sources
+        }
+        probe_context = replace(
+            context,
+            part_replacement_exclusions={
+                *context.part_replacement_exclusions,
+                *exclusions,
+            },
+        )
+        if not _run_probe(
+            probe_context,
+            started=started,
+            limit_seconds=limit_seconds,
+            seconds=8,
+        ):
+            continue
+
+        date_labels = "、".join(item["target_date"] for item in details)
+        issue = {
+            "code": "PART_REPLACEMENT_CONFLICT_VERIFIED",
+            "severity": "ERROR",
+            "confidence": "HIGH",
+            "category": "確定原因",
+            "employee_id": employee_id,
+            "employee_name": employee.name,
+            "replacement_count": len(details),
+            "replacement_dates": details,
+            "title": "③/④不在日の遅F補充と勤務希望が競合しています",
+            "message": (
+                f"{employee.name}は曜日既定の③/④を希望で上書きしている日が"
+                f"{len(details)}日あり、その日ごとに遅F補充が必要です。"
+                "この職員由来の遅F補充を診断上だけ外すと生成可能になることを確認しました。"
+            ),
+            "suggestion": (
+                f"対象日（{date_labels}）の希望または曜日既定を見直すか、"
+                "遅Fを配置できる正社員の希望・禁止設定を確認してください。"
+            ),
+        }
+        recommendation = {
+            "code": "REVIEW_PART_REPLACEMENT",
+            "title": f"{employee.name}の③/④既定日と希望を確認する",
+            "message": issue["suggestion"],
+        }
+        return [issue], [recommendation], checked, False
+
+    return [], [], checked, _remaining_seconds(started, limit_seconds) <= 1
 
 
 def _staffing_group_summary(
@@ -141,6 +633,7 @@ def _staffing_group_summary(
                     phase=5,
                     request_mode=explicit_shift,
                     ignore_employee_bans=explicit_request,
+                    ignore_floor_restriction=explicit_request,
                 ):
                     can_work_group = True
                     break
@@ -425,16 +918,19 @@ def _precheck_recommendations(issues: list[dict[str, Any]]) -> list[dict[str, An
     ]
 
 
-def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dict[str, Any]:
+def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapshot=None) -> dict[str, Any]:
     session = get_session()
-    ensure_period_employee_settings(session, period_id)
+    if snapshot is None:
+        ensure_period_employee_settings(session, period_id)
     try:
-        context = load_context(session, period_id)
+        context = snapshot or load_context(session, period_id)
     except SchedulingInputError as error:
         return {
             "status": SolverStatus.ERROR.value,
             "errors": error.messages,
             "suggestions": [],
+            "repair_options": [],
+            "diagnostic_stats": {},
             "precheck_issues": [],
             "warnings": [],
             "diagnostic_issues": [
@@ -455,18 +951,57 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
         }
 
     started = time.monotonic()
-    limit_seconds = min(float(time_limit_seconds), DIAGNOSTIC_TIME_LIMIT_SECONDS)
+    limit_seconds = min(
+        max(1.0, float(time_limit_seconds)),
+        DIAGNOSTIC_TIME_LIMIT_SECONDS,
+    )
     precheck = precheck_context(context)
     structural_issues, structural_recommendations, checked_constraints = _staffing_group_summary(
         context
     )
+    simultaneous_issues, simultaneous_recommendations, simultaneous_checked = simultaneous_staffing_summary(context)
+    structural_issues = [*simultaneous_issues, *structural_issues]
+    structural_recommendations = [*simultaneous_recommendations, *structural_recommendations]
+    checked_constraints = [*simultaneous_checked, *checked_constraints]
 
-    if precheck["issues"]:
+    excess_issues = staffing_excess_issues(context)
+    publish(diagnostic_issues=[*excess_issues, *_precheck_diagnostic_issues(precheck["issues"]), *structural_issues])
+    if excess_issues:
+        repairs, stats, timed_out = probe_repairs(
+            context, excess_issues, started=started, limit=limit_seconds,
+        )
+        additional_issues = []
+        if stats.get("excess_only_infeasible_probes"):
+            additional_issues.append({
+                "code": "CONFLICT_REMAINS_AFTER_EXCESS_REPAIR", "category": "強い候補",
+                "severity": "ERROR", "confidence": "MEDIUM",
+                "title": "人数超過の見直しだけでは解決しない条件もあります",
+                "message": f"人数超過分の希望だけを外した試行{stats['excess_only_infeasible_probes']}通りは生成不能でした。",
+                "suggestion": "検証済み修正案がある場合は、記載した有休変更・有休目標補正を含む全変更を確認してください。単独原因は断定していません。",
+            })
+        return {
+            "status": "DIAGNOSED", "suggestions": repairs, "repair_options": repairs,
+            "diagnostic_stats": stats, "precheck_issues": precheck["issues"],
+            "warnings": precheck["warnings"], "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
+            "diagnostic_issues": [*excess_issues, *_precheck_diagnostic_issues(precheck["issues"]), *structural_issues, *additional_issues],
+            "recommendations": [{"title": "人数超過の見直し（全体の生成成功は未保証）", "message": i["suggestion"]} for i in excess_issues],
+            "checked_constraints": checked_constraints, "relaxation_candidates": [],
+            "timed_out": timed_out, "elapsed_seconds": round(time.monotonic()-started, 3),
+            "message": "固定人数の超過を検出しました。修正案は全体の生成と独立検証を確認したものだけ表示します。",
+        }
+
+    if precheck["issues"] or simultaneous_issues:
         legacy_suggestions = suggestions_from_precheck(precheck["issues"])
         recommendations = _precheck_recommendations(precheck["issues"])
+        repairs, stats, timed_out = _verified_request_repairs(
+            context, started=started, limit_seconds=limit_seconds,
+        )
         return {
             "status": "DIAGNOSED",
             "suggestions": legacy_suggestions,
+            "repair_options": repairs,
+            "diagnostic_stats": stats,
             "precheck_issues": precheck["issues"],
             "warnings": precheck["warnings"],
             "constraint_issues": precheck["constraint_issues"],
@@ -479,8 +1014,141 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
             "recommendations": [*recommendations, *structural_recommendations],
             "relaxation_candidates": [],
             "checked_constraints": checked_constraints,
+            "timed_out": timed_out,
+            "message": "複数勤務の同時充足不足を検出しました。" if simultaneous_issues else "事前検証で生成不能の原因候補を検出しました。",
+        }
+
+    baseline_result = solve_context(
+        context,
+        phase=5,
+        time_limit_seconds=min(8.0, max(1.0, _remaining_seconds(started, limit_seconds))),
+        optimize=False,
+    )
+    if _is_feasible_status(baseline_result.status) and not validate_assignment_map(
+        context, baseline_result.assignments, baseline_result.extra_early
+    )[0]:
+        return {
+            "status": "FEASIBLE",
+            "suggestions": [],
+            "repair_options": [],
+            "diagnostic_stats": {},
+            "precheck_issues": [],
+            "warnings": precheck["warnings"],
+            "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
+            "diagnostic_issues": [],
+            "recommendations": [
+                {
+                    "code": "RETRY_GENERATION",
+                    "title": "自動生成を再実行する",
+                    "message": "現在の条件では実行可能解を確認できました。自動生成を再実行してください。",
+                }
+            ],
+            "relaxation_candidates": [],
+            "checked_constraints": checked_constraints,
             "timed_out": False,
-            "message": "事前検証で生成不能の原因候補を検出しました。",
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "message": "現在の条件では生成可能です。自動生成を再実行してください。",
+        }
+
+    (
+        request_issues,
+        request_recommendations,
+        request_checked,
+        request_timed_out,
+    ) = _explicit_request_conflict_diagnostic(
+        context,
+        started=started,
+        limit_seconds=min(limit_seconds, 90.0),
+    )
+    checked_constraints.extend(request_checked)
+    if request_issues:
+        publish(diagnostic_issues=[*structural_issues, *request_issues])
+        paid_repairs, paid_stats, _ = probe_repairs(
+            context, [], started=started, limit=min(limit_seconds, 180.0),
+        )
+        conflict_keys = {
+            (str(item["employee_id"]), date.fromisoformat(str(item["target_date"])))
+            for issue in request_issues
+            for item in issue.get("request_conflicts", [])
+        }
+        repair_options, diagnostic_stats, repair_timed_out = _verified_request_repairs(
+            context,
+            started=started,
+            limit_seconds=limit_seconds,
+            request_keys=conflict_keys,
+            max_options=max(0, 3-len(paid_repairs)),
+        )
+        repair_options = (paid_repairs + repair_options)[:3]
+        for key, value in paid_stats.items():
+            diagnostic_stats[key] = diagnostic_stats.get(key, 0) + value
+        checked_constraints.append(
+            {
+                "type": "REQUEST_REPAIR_SEARCH",
+                **diagnostic_stats,
+                "message": (
+                    f"競合希望{diagnostic_stats['requests_considered']}件について、"
+                    f"単独変更{diagnostic_stats['single_probes']}通り、"
+                    f"2件組み合わせ{diagnostic_stats['combination_probes']}通りを確認"
+                ),
+            }
+        )
+        return {
+            "status": "DIAGNOSED",
+            "suggestions": repair_options,
+            "repair_options": repair_options,
+            "diagnostic_stats": diagnostic_stats,
+            "precheck_issues": precheck["issues"],
+            "warnings": precheck["warnings"],
+            "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
+            "diagnostic_issues": [*structural_issues, *request_issues],
+            "recommendations": [
+                *structural_recommendations,
+                *request_recommendations,
+            ],
+            "relaxation_candidates": [],
+            "checked_constraints": checked_constraints,
+            "timed_out": request_timed_out or repair_timed_out,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "message": (
+                "競合する明示希望と、生成可能であることを確認した修正案を検出しました。"
+                if repair_options
+                else "競合する明示希望を検出しましたが、時間内に生成可能な修正案を確認できませんでした。"
+            ),
+        }
+
+    (
+        replacement_issues,
+        replacement_recommendations,
+        replacement_checked,
+        replacement_timed_out,
+    ) = _part_replacement_diagnostic(
+        context,
+        started=started,
+        limit_seconds=limit_seconds,
+    )
+    checked_constraints.extend(replacement_checked)
+    if replacement_issues:
+        return {
+            "status": "DIAGNOSED",
+            "suggestions": [],
+            "repair_options": [],
+            "diagnostic_stats": {},
+            "precheck_issues": precheck["issues"],
+            "warnings": precheck["warnings"],
+            "constraint_issues": precheck["constraint_issues"],
+            "ban_overrides": precheck["ban_overrides"],
+            "diagnostic_issues": [*structural_issues, *replacement_issues],
+            "recommendations": [
+                *structural_recommendations,
+                *replacement_recommendations,
+            ],
+            "relaxation_candidates": [],
+            "checked_constraints": checked_constraints,
+            "timed_out": replacement_timed_out,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "message": "③/④不在日の遅F補充に関する生成不能原因を検出しました。",
         }
 
     (
@@ -501,6 +1169,8 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
         return {
             "status": "DIAGNOSED",
             "suggestions": [],
+            "repair_options": [],
+            "diagnostic_stats": {},
             "precheck_issues": precheck["issues"],
             "warnings": precheck["warnings"],
             "constraint_issues": precheck["constraint_issues"],
@@ -514,100 +1184,27 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
             "message": "構造診断で生成不能の原因候補を検出しました。",
         }
 
-    suggestions: list[dict[str, Any]] = []
-    requests = sorted(
-        context.requests.items(),
-        key=lambda item: (item[0][1], item[0][0]),
+    repair_options, diagnostic_stats, timed_out = _verified_request_repairs(
+        context,
+        started=started,
+        limit_seconds=limit_seconds,
     )
-    shifts = context.shifts_by_id
-    employees = {item.id: item for item in context.employees}
-
-    candidate_changes: list[tuple[tuple[str, date], str | None]] = []
-    for key, request_item in requests:
-        for candidate in _candidate_shifts(context, *key):
-            if request_item.request_type == RequestType.SHIFT and candidate == request_item.shift_type_id:
-                continue
-            candidate_changes.append((key, candidate))
-
-    def test_changes(changes: list[tuple[tuple[str, date], str | None]]) -> bool:
-        remaining = _remaining_seconds(started, limit_seconds)
-        if remaining <= 0:
-            return False
-        result = solve_with_relief_stages(
-            context,
-            time_limit_seconds=min(5.0, remaining),
-            request_overrides=dict(changes),
-        )
-        return _is_feasible_status(result.status)
-
-    for key, candidate in candidate_changes:
-        if len(suggestions) >= 3 or _remaining_seconds(started, limit_seconds) <= 0:
-            break
-        if not test_changes([(key, candidate)]):
-            continue
-        request_item = context.requests[key]
-        current = (
-            shifts[request_item.shift_type_id].symbol
-            if request_item.shift_type_id
-            else request_item.request_type.value
-        )
-        suggestions.append(
-            {
-                "verified": True,
-                "changes": [
-                    {
-                        "employee_id": key[0],
-                        "employee_name": employees[key[0]].name,
-                        "target_date": key[1].isoformat(),
-                        "from": current,
-                        "to_shift_type_id": candidate,
-                        "to": shifts[candidate].symbol if candidate else "希望なし",
-                    }
-                ],
-                "message": "この1セルを変更すると生成できる可能性があります。",
-            }
-        )
-
-    if len(suggestions) < 3:
-        limited = candidate_changes[:12]
-        for left, right in itertools.combinations(limited, 2):
-            if len(suggestions) >= 3 or _remaining_seconds(started, limit_seconds) <= 0:
-                break
-            if left[0] == right[0]:
-                continue
-            changes = [left, right]
-            if not test_changes(changes):
-                continue
-            rendered: list[dict[str, Any]] = []
-            for key, candidate in changes:
-                request_item = context.requests[key]
-                current = (
-                    shifts[request_item.shift_type_id].symbol
-                    if request_item.shift_type_id
-                    else request_item.request_type.value
-                )
-                rendered.append(
-                    {
-                        "employee_id": key[0],
-                        "employee_name": employees[key[0]].name,
-                        "target_date": key[1].isoformat(),
-                        "from": current,
-                        "to_shift_type_id": candidate,
-                        "to": shifts[candidate].symbol if candidate else "希望なし",
-                    }
-                )
-            suggestions.append(
-                {
-                    "verified": True,
-                    "changes": rendered,
-                    "message": "この2セルを変更すると生成できる可能性があります。",
-                }
-            )
-
-    timed_out = _remaining_seconds(started, limit_seconds) <= 0
+    checked_constraints.append(
+        {
+            "type": "REQUEST_REPAIR_SEARCH",
+            **diagnostic_stats,
+            "message": (
+                f"明示希望{diagnostic_stats['requests_considered']}件について、"
+                f"単独変更{diagnostic_stats['single_probes']}通り、"
+                f"2件組み合わせ{diagnostic_stats['combination_probes']}通りを確認"
+            ),
+        }
+    )
     return {
         "status": "DIAGNOSED",
-        "suggestions": suggestions,
+        "suggestions": repair_options,
+        "repair_options": repair_options,
+        "diagnostic_stats": diagnostic_stats,
         "precheck_issues": precheck["issues"],
         "warnings": precheck["warnings"],
         "constraint_issues": precheck["constraint_issues"],
@@ -620,7 +1217,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300) -> dic
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "message": (
             "検証済みの希望変更候補を表示しています。"
-            if suggestions
+            if repair_options
             else "時間内に検証済みの希望変更候補を発見できませんでした。勤務グループ・希望・禁止設定を確認してください。"
         ),
     }

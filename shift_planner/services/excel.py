@@ -42,6 +42,8 @@ WARNING_FILL = PatternFill("solid", fgColor="FDE9D9")
 REQUEST_FILL = PatternFill("solid", fgColor="F4CCCC")
 EXTERNAL_NIGHT_LEADER_ROW_ID = "__EXTERNAL_NIGHT_LEADER__"
 EXTERNAL_NIGHT_LEADER_LABEL = "\u5916\u90e8\u591c\u52e4\u30ea\u30fc\u30c0\u30fc"
+REQUEST_WEEKDAY_ROW_LABEL = "曜日"
+JAPANESE_WEEKDAYS = ("月", "火", "水", "木", "金", "土", "日")
 
 
 def _assignment_symbol(row: Any) -> str:
@@ -729,6 +731,13 @@ def build_request_template(period_id: str) -> Path | None:
         ]
     )
     sheet.append(["内部職員ID", "氏名", *dates])
+    sheet.append(
+        [
+            REQUEST_WEEKDAY_ROW_LABEL,
+            REQUEST_WEEKDAY_ROW_LABEL,
+            *[JAPANESE_WEEKDAYS[target_date.weekday()] for target_date in dates],
+        ]
+    )
     requests = {
         (item.employee_id, item.target_date): item
         for item in session.scalars(
@@ -775,9 +784,14 @@ def build_request_template(period_id: str) -> Path | None:
                 row.append(shifts[item.shift_type_id].symbol if item.shift_type_id else "")
         sheet.append(row)
     _style_header(sheet, row=2)
-    sheet.freeze_panes = "C3"
+    _style_header(sheet, row=3)
+    for column_index in range(3, len(dates) + 3):
+        sheet.cell(2, column_index).number_format = "dd"
+    sheet.freeze_panes = "C4"
     sheet.column_dimensions["A"].hidden = True
     _autosize(sheet, maximum=14)
+    for column_index in range(3, len(dates) + 3):
+        sheet.column_dimensions[get_column_letter(column_index)].width = 5
     guide = workbook.create_sheet("記号一覧")
     guide.append(["記号", "名称", "コード"])
     for shift in session.scalars(
@@ -831,6 +845,22 @@ def import_request_workbook(period_id: str, stream: BinaryIO) -> dict[str, Any]:
             break
     if not header_row_index:
         return {"success": False, "errors": ["日付列が対象期間テンプレートと一致しません"]}
+    data_start_row = header_row_index + 1
+    weekday_row = tuple(cell.value for cell in sheet[data_start_row])
+    weekday_marker = str(_row_value(weekday_row, 1) or "").strip()
+    if weekday_marker == REQUEST_WEEKDAY_ROW_LABEL:
+        weekday_errors: list[str] = []
+        for column_index, target_date in enumerate(expected_dates, 3):
+            actual_label = str(_row_value(weekday_row, column_index - 1) or "").strip()
+            expected_label = JAPANESE_WEEKDAYS[target_date.weekday()]
+            if actual_label != expected_label:
+                weekday_errors.append(
+                    f"{get_column_letter(column_index)}列の曜日が対象期間と一致しません"
+                    f"（期待: {expected_label}、入力: {actual_label or '空欄'}）"
+                )
+        if weekday_errors:
+            return {"success": False, "errors": weekday_errors}
+        data_start_row += 1
     employees = {
         item.id: item
         for item in session.scalars(select(Employee)).all()
@@ -846,8 +876,8 @@ def import_request_workbook(period_id: str, stream: BinaryIO) -> dict[str, Any]:
     errors: list[str] = []
     seen_employees: set[str] = set()
     for row_index, row in enumerate(
-        sheet.iter_rows(min_row=header_row_index + 1, values_only=True),
-        header_row_index + 1,
+        sheet.iter_rows(min_row=data_start_row, values_only=True),
+        data_start_row,
     ):
         if not any(value not in {None, ""} for value in row):
             continue

@@ -20,6 +20,7 @@ export type Employee = {
   can_auto_half_day: boolean;
   can_cross_floor_support: boolean;
   excluded_from_staffing_count: boolean;
+  ignore_holiday_target?: boolean;
   default_holiday_target_units: number;
   default_paid_leave_target_units: number;
   client_id?: string;

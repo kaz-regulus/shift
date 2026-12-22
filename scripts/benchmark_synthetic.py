@@ -17,14 +17,15 @@ from shift_planner.models import (
     PeriodEmployeeSetting,
     SchedulePeriod,
     ShiftType,
-    StaffingRule,
+    StaffingGroupRule,
+    StaffingGroupRuleMember,
 )
 from shift_planner.services.seed import ensure_default_shift_types
 from shift_planner.services.solver import generate_schedule
 from shift_planner.services.validator import validate_version
 
 
-def run_benchmark(time_limit_seconds: int) -> dict[str, object]:
+def run_benchmark(time_limit_seconds: int, *, workers=0, background=False) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="shift-planner-benchmark-") as temp_name:
         root = Path(temp_name)
         config = AppConfig(
@@ -35,6 +36,7 @@ def run_benchmark(time_limit_seconds: int) -> dict[str, object]:
             sync_work_dir=root / "sync-work",
             nas_root=None,
             solver_time_limit_seconds=time_limit_seconds,
+            solver_worker_count=workers,
             diagnostic_time_limit_seconds=time_limit_seconds,
         )
         app = create_app(config)
@@ -89,20 +91,39 @@ def run_benchmark(time_limit_seconds: int) -> dict[str, object]:
                 for suffix, required in (("EARLY", 2), ("DAY", 4), ("LATE", 2)):
                     shift = shifts[f"{floor}_{suffix}"]
                     session.add(
-                        StaffingRule(
+                        StaffingGroupRule(
                             name=f"{floor}階{suffix}",
-                            shift_type_id=shift.id,
+                            members=[StaffingGroupRuleMember(shift_type_id=shift.id)],
                             scope=RuleScope.STANDARD,
-                            required_count=required,
+                            min_count=required,
                         )
                     )
             session.commit()
+            from shift_planner.services.scheduling_context import load_context
+            groups = load_context(session, period.id).staffing_groups
+            if len(groups) != 6 * 31 or sum(g.min_count for g in groups) != 16 * 31:
+                raise RuntimeError("測定用勤務グループの人数設定が不正です")
 
             started = time.monotonic()
-            result = generate_schedule(
-                period.id,
-                time_limit_seconds=time_limit_seconds,
-            )
+            first = None
+            if background:
+                from shift_planner.services.generation_jobs import start_generation_job
+                job = start_generation_job(app, period.id, max_seconds=time_limit_seconds)
+                while job.status in {"queued", "running"}:
+                    if job.control.preview and first is None:
+                        first = time.monotonic() - started
+                    if time.monotonic() - started > time_limit_seconds + 10:
+                        job.control.stop()
+                        raise TimeoutError("生成ジョブが終了しません")
+                    time.sleep(0.02)
+                result = job.result or {}
+                if job.status == "failed":
+                    raise RuntimeError(job.errors)
+                first = first or time.monotonic() - started
+            else:
+                result = generate_schedule(
+                    period.id, time_limit_seconds=time_limit_seconds, solver_worker_count=workers,
+                )
             elapsed = time.monotonic() - started
             version = result.get("version")
             validation_errors = validate_version(version["id"]) if version else []
@@ -114,6 +135,9 @@ def run_benchmark(time_limit_seconds: int) -> dict[str, object]:
                 "phase": result.get("phase"),
                 "elapsed_seconds": round(elapsed, 3),
                 "validation_errors": validation_errors,
+                "performance": result.get("performance"),
+                "first_saved_seconds": round(first, 3) if first else None,
+                "improvement_available": result.get("improvement_available", False),
             }
         dispose_database()
         close_configured_logging()
@@ -123,8 +147,10 @@ def run_benchmark(time_limit_seconds: int) -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=300)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--background", action="store_true")
     args = parser.parse_args()
-    result = run_benchmark(args.limit)
+    result = run_benchmark(args.limit, workers=args.workers, background=args.background)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] not in {"SUCCESS", "FEASIBLE_TIMEOUT"}:
         raise SystemExit(1)

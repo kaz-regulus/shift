@@ -157,4 +157,33 @@ describe("resolveShiftPaste", () => {
     ]);
     expect(result.values[0][0].value).toBe("");
   });
+
+  it("allows an outside-floor shift only in request input mode", async () => {
+    const otherFloor: ShiftType = {
+      ...day,
+      id: "day-4f",
+      code: "4_DAY",
+      name: "4階日勤",
+      symbol: "4△",
+      floor: "4F"
+    };
+
+    const requestResult = await resolveShiftPaste("4△", 0, 0, {
+      mode: "request",
+      employees: [employee],
+      shifts: [otherFloor]
+    });
+    const scheduleResult = await resolveShiftPaste("4△", 0, 0, {
+      mode: "schedule",
+      employees: [employee],
+      shifts: [otherFloor]
+    });
+
+    expect(requestResult.errors).toEqual([]);
+    expect(requestResult.values[0][0].value).toBe(`shift:${otherFloor.id}`);
+    expect(scheduleResult.errors).toEqual([
+      `${employee.name} 1列目: 「4△」はこの職員には入力できません。`
+    ]);
+    expect(scheduleResult.values[0][0].value).toBe("");
+  });
 });

@@ -1,6 +1,7 @@
 import { ApiRequestError, api } from "../core/api";
 import {
   notifyDirtyProvidersChanged,
+  hasDirtyDrafts,
   registerDirtyProvider
 } from "../core/draft";
 import { byId, datesBetween, escapeHtml, setInlineError, showMessage } from "../core/dom";
@@ -18,6 +19,7 @@ import type {
 } from "../core/types";
 import { ExcelGrid, type GridCell } from "../grid/excel-grid";
 import { resolveShiftPaste } from "../grid/paste-resolver";
+import { renderSimultaneousStaffingDetails, type SimultaneousStaffingIssue } from "./diagnostic-staffing";
 
 export function employeesForSavedVersion(
   employees: Employee[],
@@ -533,6 +535,29 @@ function requestCell(
     : { value: "", display: "" };
 }
 
+export function requestCellFromValue(value: string | null, shifts: ShiftType[]): GridCell {
+  if (!value) return { value: "", display: "" };
+  if (value === "request:OFF") {
+    return { value, display: "休", className: "shift-REST" };
+  }
+  if (value === "request:PAID_LEAVE") {
+    return { value, display: "有休", className: "shift-PAID_LEAVE" };
+  }
+  if (value === "request:GENERIC_NIGHT") {
+    return { value, display: "夜", className: "shift-NIGHT" };
+  }
+  if (!value.startsWith("shift:")) return { value: "", display: "" };
+  const shift = shifts.find((item) => item.id === value.slice(6));
+  return shift
+    ? {
+        value,
+        display: shiftDisplay(shift),
+        className: `shift-${shift.category}`,
+        title: shiftTitle(shift)
+      }
+    : { value: "", display: "" };
+}
+
 function shiftCell(shift: ShiftType, fixed = false): GridCell {
   return {
     value: shift.id,
@@ -553,6 +578,35 @@ export class ScheduleFeature {
   private selectedScheduleCell: { employeeId: string; targetDate: string } | null = null;
   private generationPollTimer: number | null = null;
   private generationJobId: string | null = null;
+  private diagnosticId = "";
+  private diagnosticEpoch = 0;
+  private improvementId = "";
+  private initialVersionId = "";
+
+  private invalidateSearches(): void {
+    this.invalidateDiagnosis();
+    const id = this.improvementId || this.generationJobId;
+    if (!id) return;
+    this.improvementId = "";
+    this.initialVersionId = "";
+    this.clearGenerationJob();
+    this.setGenerateRunning(false);
+    byId("adopt-improvement").classList.add("hidden");
+    byId("generate-status").textContent = "条件変更のため探索を停止しました。";
+    void api(`/api/generation-jobs/${id}/stop`, {method: "POST"}).catch(() =>
+      setInlineError("schedule-action-error", "停止を確認できません。保存版を確認してください。"));
+  }
+
+  private invalidateDiagnosis(): void {
+    this.diagnosticEpoch++;
+    if (!this.diagnosticId) return;
+    const id = this.diagnosticId;
+    this.diagnosticId = "";
+    byId("warning-list").replaceChildren();
+    this.renderGenerationRelaxationCandidates([]);
+    byId("diagnose-status").textContent = "診断結果を無効にしました。";
+    void api(`/api/diagnostic-jobs/${id}`, {method: "DELETE"}).catch(() => {});
+  }
   private absenceRelaxationCandidates: AbsenceRelaxationCandidate[] = [];
   private generationRelaxationCandidates: StaffingGroupRelaxationCandidate[] = [];
   private externalNightLeaderDraft = new Map<string, string>();
@@ -564,6 +618,31 @@ export class ScheduleFeature {
 
   initialize(): void {
     this.bindActions();
+    window.addEventListener("shiftplanner:inputs-saved", () => this.invalidateSearches());
+    window.addEventListener("shiftplanner:draftchange", () => {
+      if ((this.diagnosticId || this.improvementId || this.generationJobId) && hasDirtyDrafts())
+        this.invalidateSearches();
+    });
+    const adopt = byId<HTMLButtonElement>("adopt-improvement");
+    adopt.onclick = async () => {
+      const id = this.improvementId;
+      if (!id || !this.period || this.version?.id !== this.initialVersionId || hasDirtyDrafts()) return;
+      adopt.disabled = true;
+      try {
+        const result = await api<{version: Version}>(`/api/generation-jobs/${id}/adopt`, {
+          method: "POST", body: JSON.stringify({version_id: this.initialVersionId})
+        });
+        if (id !== this.improvementId || hasDirtyDrafts()) return;
+        adopt.classList.add("hidden");
+        this.improvementId = "";
+        await this.loadPeriod(this.period.id, false, result.version.id);
+        byId("generate-status").textContent = "改善版を新版として保存しました。";
+      } catch (error) {
+        setInlineError("schedule-action-error", String(error));
+      } finally {
+        adopt.disabled = false;
+      }
+    };
     registerDirtyProvider(
       "schedule-external-night-leaders",
       "勤務希望",
@@ -756,6 +835,7 @@ export class ScheduleFeature {
     updateHistory = true,
     preferredVersionId?: string | null
   ): Promise<void> {
+    if (this.period && this.period.id !== periodId) this.invalidateSearches();
     this.requestGrid?.destroy();
     this.requestGrid = null;
     this.scheduleGrid?.destroy();
@@ -814,11 +894,15 @@ export class ScheduleFeature {
     const values: Record<string, GridCell> = {};
     for (const employee of employees) {
       for (const date of datesBetween(this.period.start_date, this.period.end_date)) {
-        values[`${employee.id}:${date}`] = employeeAvailableOnDate(employee, date)
-          ? requestCell(
-              requestMap.get(`${employee.id}:${date}`),
+        const request = requestMap.get(`${employee.id}:${date}`);
+        const displayedValue = request && request.source !== "PART_DEFAULT"
+          ? requestCell(request, this.options.shifts())
+          : requestCellFromValue(
+              requestDefaultValueForDate(employee.id, date, partDefaults, partNthDefaults),
               this.options.shifts()
-            )
+            );
+        values[`${employee.id}:${date}`] = employeeAvailableOnDate(employee, date)
+          ? displayedValue
           : { value: "", display: "" };
       }
     }
@@ -859,6 +943,7 @@ export class ScheduleFeature {
   }
 
   private renderGridStatus(prefix: "request" | "schedule", status: GridStatus): void {
+    if (status.dirty) this.invalidateSearches();
     byId(`${prefix}-status`).textContent = `選択 ${status.selected} / 未保存 ${status.dirty} / エラー ${status.errors}`;
     setInlineError(
       prefix === "request" ? "request-error" : "schedule-edit-error",
@@ -919,6 +1004,7 @@ export class ScheduleFeature {
   }
 
   private async loadVersion(versionId: string, updateHistory = true): Promise<void> {
+    if (this.initialVersionId && versionId !== this.initialVersionId) this.invalidateSearches();
     this.scheduleGrid?.destroy();
     this.scheduleGrid = null;
     if (!versionId) {
@@ -1760,15 +1846,27 @@ export class ScheduleFeature {
     }
     this.generationPollTimer = window.setTimeout(() => {
       void this.pollGenerationJob(jobId);
-    }, 1000);
+    }, this.initialVersionId ? 1000 : 300);
   }
 
   private async pollGenerationJob(jobId: string): Promise<void> {
     this.generationJobId = jobId;
     try {
-      const job = await api<GenerationJob>(`/api/generation-jobs/${jobId}`);
+      const job = await api<GenerationJob & {improvement_available?: boolean; changed_cells?: number}>(`/api/generation-jobs/${jobId}`);
+      if (this.generationJobId !== jobId) return;
+      if (job.version && this.initialVersionId !== job.version.id) {
+        if (hasDirtyDrafts() || (this.period && this.period.id !== job.period_id)) {
+          this.invalidateSearches();
+          return;
+        }
+        this.initialVersionId = job.version.id;
+        await this.loadPeriod(job.period_id, false, job.version.id);
+        if (this.generationJobId !== jobId) return;
+      }
       this.renderGenerateStatus(job);
       if (job.status === "queued" || job.status === "running") {
+        if (job.version) byId("generate-status").textContent =
+          `成立版を保存しました。品質改善中 ${job.progress_percent}% / ${job.elapsed_seconds}秒経過`;
         this.setGenerateRunning(true);
         this.scheduleGenerationPoll(jobId);
         return;
@@ -1784,10 +1882,15 @@ export class ScheduleFeature {
             .join("\n")
         );
         setInlineError("schedule-action-error", "");
-        await this.loadPeriod(job.period_id, false, job.version.id);
-        byId<HTMLSelectElement>("version-select").value = job.version.id;
+        if (job.improvement_available && this.version?.id === job.version.id) {
+          this.improvementId = jobId;
+          const button = byId("adopt-improvement");
+          button.classList.remove("hidden");
+          button.textContent = `改善版を新版として保存（変更${job.changed_cells}セル）`;
+        }
         byId("generate-status").textContent =
-          `生成完了 100%${this.generationPerformanceText(job)}`;
+          `生成完了 100%${this.generationPerformanceText(job)}` +
+          (this.improvementId ? "　改善版が見つかりました。採用すると別の版に保存します。" : "");
         this.renderGenerationRelaxationCandidates([]);
         return;
       }
@@ -1796,6 +1899,7 @@ export class ScheduleFeature {
         this.generationJobError(job) || "生成できませんでした。"
       );
     } catch (error) {
+      if (this.generationJobId !== jobId) return;
       this.clearGenerationJob();
       this.setGenerateRunning(false);
       const message =
@@ -1815,10 +1919,12 @@ export class ScheduleFeature {
       showMessage("対象期間を選択してください。", "error");
       return;
     }
-    if (this.requestGrid?.dirty) {
-      setInlineError("schedule-action-error", "先に未保存の勤務希望を保存してください。");
+    if (hasDirtyDrafts() || this.requestGrid?.dirty || this.scheduleGrid?.dirty) {
+      setInlineError("schedule-action-error", "先に未保存の変更を保存してください。");
       return;
     }
+    this.invalidateSearches();
+    const epoch = this.diagnosticEpoch;
     this.clearGenerationJob();
     this.setGenerateRunning(true);
     byId("generate-status").textContent = "生成ジョブを開始しています...";
@@ -1837,6 +1943,12 @@ export class ScheduleFeature {
           )
         }
       );
+      if (epoch !== this.diagnosticEpoch || hasDirtyDrafts()) {
+        await api(`/api/generation-jobs/${job.job_id}/stop`, {method:"POST"});
+        this.setGenerateRunning(false);
+        byId("generate-status").textContent = "変更があったため生成を停止しました。";
+        return;
+      }
       this.persistGenerationJob(job);
       this.renderGenerateStatus(job);
       await this.pollGenerationJob(job.job_id);
@@ -1868,6 +1980,7 @@ export class ScheduleFeature {
       const result = await api<{
         message?: string;
         elapsed_seconds?: number;
+        timed_out?: boolean;
         precheck_issues?: Array<{ message: string; suggestion?: string }>;
         warnings?: Array<{ message: string }>;
         suggestions: Array<{
@@ -1943,12 +2056,19 @@ export class ScheduleFeature {
 
   private async diagnoseStructured(): Promise<void> {
     if (!this.period) return;
+    if (hasDirtyDrafts() || this.generationJobId) {
+      showMessage("未保存の変更を保存し、生成が終了してから診断してください。", "error");
+      return;
+    }
+    this.invalidateDiagnosis();
+    const epoch = this.diagnosticEpoch;
     this.renderGenerationRelaxationCandidates([]);
     const button = byId<HTMLButtonElement>("diagnose-schedule");
     const status = byId("diagnose-status");
     const originalText = button.textContent || "生成不能を診断";
     const startedAt = Date.now();
     const renderElapsed = () => {
+      if (epoch !== this.diagnosticEpoch) return;
       const elapsed = Math.floor((Date.now() - startedAt) / 1000);
       status.textContent = `診断中... ${elapsed}秒経過 / 最大300秒`;
     };
@@ -1957,157 +2077,275 @@ export class ScheduleFeature {
     renderElapsed();
     const timer = window.setInterval(renderElapsed, 1000);
     try {
-      const result = await api<{
-        message?: string;
-        elapsed_seconds?: number;
-        precheck_issues?: Array<{ message: string; suggestion?: string }>;
-        warnings?: Array<{ message: string }>;
-        diagnostic_issues?: Array<{
-          title?: string;
+      const {job_id} = await api<{job_id: string}>(`/api/periods/${this.period.id}/diagnostic-jobs`, {method:"POST"});
+      if (epoch !== this.diagnosticEpoch || hasDirtyDrafts()) {
+        await api(`/api/diagnostic-jobs/${job_id}`, {method:"DELETE"});
+        return;
+      }
+      this.diagnosticId = job_id;
+      let previous = "";
+      while (epoch === this.diagnosticEpoch) {
+        const result = await api<{
+          done?: boolean;
+          error?: string;
           message?: string;
-          category?: string;
-          confidence?: string;
-          group_name?: string;
-          target_date?: string;
-          required_count?: number;
-          fixed_count?: number;
-          candidate_count?: number;
-          member_shifts?: string[];
-          excluded_reasons?: Array<{ reason: string; count: number }>;
-        }>;
-        recommendations?: Array<{ title?: string; message?: string }>;
-        relaxation_candidates?: StaffingGroupRelaxationCandidate[];
-        checked_constraints?: Array<{
-          message?: string;
-          member_shifts?: string[];
-        }>;
-        suggestions?: Array<{
-          message: string;
-          changes: Array<{
-            employee_name: string;
-            target_date: string;
-            from: string;
-            to: string;
+          elapsed_seconds?: number;
+          timed_out?: boolean;
+          precheck_issues?: Array<{ message: string; suggestion?: string }>;
+          warnings?: Array<{ message: string }>;
+          diagnostic_issues?: Array<SimultaneousStaffingIssue & {
+            title?: string;
+            message?: string;
+            category?: string;
+            confidence?: string;
+            suggestion?: string;
+            group_name?: string;
+            target_date?: string;
+            required_count?: number;
+            fixed_count?: number;
+            candidate_count?: number;
+            member_shifts?: string[];
+            excluded_reasons?: Array<{ reason: string; count: number }>;
+            employee_name?: string;
+            replacement_count?: number;
+            replacement_dates?: Array<{
+              target_date: string;
+              default_shift_symbol: string;
+              replacement_shift_symbol: string;
+              request_label: string;
+            }>;
+            request_conflicts?: Array<{
+              employee_id: string;
+              employee_name: string;
+              target_date: string;
+              request_type: string;
+              shift_type_id: string | null;
+              shift_symbol: string;
+            }>;
           }>;
-        }>;
-      }>(`/api/periods/${this.period.id}/diagnose`, { method: "POST" });
-      this.renderGenerationRelaxationCandidates(result.relaxation_candidates || []);
+          recommendations?: Array<{ title?: string; message?: string }>;
+          relaxation_candidates?: StaffingGroupRelaxationCandidate[];
+          checked_constraints?: Array<{
+            message?: string;
+            member_shifts?: string[];
+          }>;
+          suggestions?: Array<{
+            verified?: boolean;
+            message: string;
+            reason?: string;
+            impact?: string;
+            resolved_issue_codes?: string[];
+            changes: Array<{
+              employee_name: string;
+              target_date: string;
+              from: string;
+              to: string;
+            }>;
+          }>;
+          repair_options?: Array<{
+            verified: boolean;
+            message: string;
+            reason: string;
+            impact: string;
+            resolved_issue_codes: string[];
+            changes: Array<{
+              employee_name: string;
+              target_date: string;
+              from: string;
+              to: string;
+            }>;
+          }>;
+          diagnostic_stats?: {
+            requests_considered?: number;
+            alternatives_considered?: number;
+            single_probes?: number;
+            combination_probes?: number;
+          };
+        }>(`/api/diagnostic-jobs/${job_id}`);
+        if (epoch !== this.diagnosticEpoch) return;
+        if (result.error) throw new Error(result.error);
+        const state = JSON.stringify(result);
+        if (!result.done && (previous === state || (!result.repair_options?.length && !result.diagnostic_issues?.length))) {
+          await new Promise(resolve => window.setTimeout(resolve, 500));
+          continue;
+        }
+        previous = state;
+        this.renderGenerationRelaxationCandidates(result.relaxation_candidates || []);
 
-      const diagnosticHtml = (result.diagnostic_issues || []).length
-        ? `<div class="mb-3 space-y-3">${(result.diagnostic_issues || [])
-            .map((issue) => {
-              const meta = [
-                issue.category,
-                issue.confidence ? `信頼度: ${issue.confidence}` : "",
-                issue.target_date,
-                issue.group_name
-              ].filter(Boolean);
-              const details = [
-                issue.required_count !== undefined ? `必要: ${issue.required_count}名` : "",
-                issue.fixed_count !== undefined ? `固定済み: ${issue.fixed_count}名` : "",
-                issue.candidate_count !== undefined ? `候補: ${issue.candidate_count}名` : "",
-                issue.member_shifts?.length ? `対象勤務: ${issue.member_shifts.join(" / ")}` : ""
-              ].filter(Boolean);
-              const reasons = issue.excluded_reasons?.length
-                ? `<ul class="mt-2 list-disc pl-5">${issue.excluded_reasons
-                    .map(
-                      (reason) =>
-                        `<li>${escapeHtml(reason.reason)}: ${escapeHtml(String(reason.count))}名</li>`
-                    )
-                    .join("")}</ul>`
-                : "";
-              return `<section class="rounded-md border border-red-200 bg-red-50 p-3">
-                <div class="text-xs font-semibold text-red-700">${escapeHtml(meta.join(" / "))}</div>
-                <strong class="mt-1 block">${escapeHtml(issue.title || "生成不能の原因候補")}</strong>
-                <p class="mt-1">${escapeHtml(issue.message || "")}</p>
-                ${details.length ? `<p class="mt-2 text-sm">${escapeHtml(details.join("、"))}</p>` : ""}
-                ${reasons}
-              </section>`;
-            })
-            .join("")}</div>`
-        : "";
-      const issueHtml = !diagnosticHtml && (result.precheck_issues || []).length
-        ? `<div class="mb-3 rounded-md border border-red-200 bg-red-50 p-3">
-            <strong>事前検証で見つかった問題</strong>
-            <ul class="mt-2 list-disc pl-5">${(result.precheck_issues || [])
-              .map(
-                (issue) =>
-                  `<li>${escapeHtml(issue.message)}${
-                    issue.suggestion ? ` ${escapeHtml(issue.suggestion)}` : ""
-                  }</li>`
-              )
-              .join("")}</ul>
-          </div>`
-        : "";
-      const warningHtml = !diagnosticHtml && (result.warnings || []).length
-        ? `<div class="mb-3 rounded-md border border-amber-200 bg-amber-50 p-3">
-            <strong>警告</strong>
-            <ul class="mt-2 list-disc pl-5">${(result.warnings || [])
-              .map((warning) => `<li>${escapeHtml(warning.message)}</li>`)
-              .join("")}</ul>
-          </div>`
-        : "";
-      const recommendationHtml = (result.recommendations || []).length
-        ? `<div class="mb-3 rounded-md border border-blue-200 bg-blue-50 p-3">
-            <strong>変更案</strong>
-            <ul class="mt-2 list-disc pl-5">${(result.recommendations || [])
-              .map(
-                (item) =>
-                  `<li><strong>${escapeHtml(item.title || "変更案")}</strong>: ${escapeHtml(
-                    item.message || ""
-                  )}</li>`
-              )
-              .join("")}</ul>
-          </div>`
-        : "";
-      const checkedHtml = (result.checked_constraints || []).length
-        ? `<details class="mb-3 rounded-md border border-slate-200 bg-white p-3">
-            <summary class="cursor-pointer font-semibold">確認した条件</summary>
-            <ul class="mt-2 list-disc pl-5">${(result.checked_constraints || [])
-              .map((item) => {
-                const details = [
-                  item.message || "",
-                  item.member_shifts?.length ? `対象勤務: ${item.member_shifts.join(" / ")}` : ""
+        const diagnosticHtml = (result.diagnostic_issues || []).length
+          ? `<div class="mb-3 space-y-3">${(result.diagnostic_issues || [])
+              .map((issue) => {
+                const meta = [
+                  issue.category,
+                  issue.confidence ? `信頼度: ${issue.confidence}` : "",
+                  issue.target_date,
+                  issue.group_name
                 ].filter(Boolean);
-                return `<li>${escapeHtml(details.join("、"))}</li>`;
+                const details = issue.shift_requirements?.length ? [] : [
+                  issue.required_count !== undefined ? `必要: ${issue.required_count}名` : "",
+                  issue.fixed_count !== undefined ? `固定済み: ${issue.fixed_count}名` : "",
+                  issue.candidate_count !== undefined ? `候補: ${issue.candidate_count}名` : "",
+                  issue.member_shifts?.length ? `対象勤務: ${issue.member_shifts.join(" / ")}` : ""
+                ].filter(Boolean);
+                const reasons = issue.excluded_reasons?.length
+                  ? `<ul class="mt-2 list-disc pl-5">${issue.excluded_reasons
+                      .map(
+                        (reason) =>
+                          `<li>${escapeHtml(reason.reason)}: ${escapeHtml(String(reason.count))}名</li>`
+                      )
+                      .join("")}</ul>`
+                  : "";
+                const replacementDates = issue.replacement_dates?.length
+                  ? `<ul class="mt-2 list-disc pl-5">${issue.replacement_dates
+                      .map(
+                        (item) =>
+                          `<li>${escapeHtml(item.target_date)}: ${escapeHtml(
+                            item.default_shift_symbol
+                          )}既定を${escapeHtml(item.request_label)}で上書き → ${escapeHtml(
+                            item.replacement_shift_symbol
+                          )} 1名必要</li>`
+                      )
+                      .join("")}</ul>`
+                  : "";
+                const requestConflicts = issue.request_conflicts?.length
+                  ? `<div class="mt-2 max-h-72 overflow-y-auto rounded border border-red-200 bg-white p-2">
+                      <strong class="text-sm">競合する勤務希望</strong>
+                      <ul class="mt-1 space-y-1 text-sm">${issue.request_conflicts
+                        .map(
+                          (item) =>
+                            `<li>${escapeHtml(item.target_date)} ${escapeHtml(
+                              item.employee_name
+                            )} ${escapeHtml(item.shift_symbol)}</li>`
+                        )
+                        .join("")}</ul>
+                    </div>`
+                  : "";
+                return `<section class="rounded-md border border-red-200 bg-red-50 p-3">
+                  <div class="text-xs font-semibold text-red-700">${escapeHtml(meta.join(" / "))}</div>
+                  <strong class="mt-1 block">${escapeHtml(issue.title || "生成不能の原因候補")}</strong>
+                  <p class="mt-1">${escapeHtml(issue.message || "")}</p>
+                  ${issue.suggestion ? `<p class="mt-2 text-sm">対処: ${escapeHtml(issue.suggestion)}</p>` : ""}
+                  ${details.length ? `<p class="mt-2 text-sm">${escapeHtml(details.join("、"))}</p>` : ""}
+                  ${reasons}
+                  ${replacementDates}
+                  ${requestConflicts}
+                  ${renderSimultaneousStaffingDetails(issue)}
+                </section>`;
               })
-              .join("")}</ul>
-          </details>`
-        : "";
-      const suggestionHtml = !diagnosticHtml && !recommendationHtml && (result.suggestions || []).length
-        ? `<ol class="space-y-3">${(result.suggestions || [])
-            .map(
-              (suggestion) => `<li class="rounded-md border border-blue-200 bg-blue-50 p-3">
-                <strong>${escapeHtml(suggestion.message)}</strong>
-                <ul class="mt-2 list-disc pl-5">${suggestion.changes
-                  .map((change) => {
-                    const datePrefix = change.target_date
-                      ? `${escapeHtml(change.target_date)}: `
-                      : "";
-                    return `<li>${escapeHtml(change.employee_name)} ${datePrefix}${escapeHtml(
-                      change.from
-                    )} → ${escapeHtml(change.to)}</li>`;
-                  })
-                  .join("")}</ul>
-              </li>`
-            )
-            .join("")}</ol>`
-        : "";
-      byId("warning-list").innerHTML =
-        diagnosticHtml ||
-        issueHtml ||
-        warningHtml ||
-        recommendationHtml ||
-        checkedHtml ||
-        suggestionHtml
-          ? `${diagnosticHtml}${issueHtml}${warningHtml}${recommendationHtml}${checkedHtml}${suggestionHtml}`
-          : `<p>${escapeHtml(
-              result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
-            )}</p>`;
-      status.textContent = `診断完了 ${result.elapsed_seconds ?? Math.round(
-        (Date.now() - startedAt) / 1000
-      )}秒`;
+              .join("")}</div>`
+          : "";
+        const issueHtml = !diagnosticHtml && (result.precheck_issues || []).length
+          ? `<div class="mb-3 rounded-md border border-red-200 bg-red-50 p-3">
+              <strong>事前検証で見つかった問題</strong>
+              <ul class="mt-2 list-disc pl-5">${(result.precheck_issues || [])
+                .map(
+                  (issue) =>
+                    `<li>${escapeHtml(issue.message)}${
+                      issue.suggestion ? ` ${escapeHtml(issue.suggestion)}` : ""
+                    }</li>`
+                )
+                .join("")}</ul>
+            </div>`
+          : "";
+        const warningHtml = (result.warnings || []).length
+          ? `<div class="mb-3 rounded-md border border-amber-200 bg-amber-50 p-3">
+              <strong>警告</strong>
+              <ul class="mt-2 list-disc pl-5">${(result.warnings || [])
+                .map((warning) => `<li>${escapeHtml(warning.message)}</li>`)
+                .join("")}</ul>
+            </div>`
+          : "";
+        const summaryHtml = !diagnosticHtml && !issueHtml && result.message
+          ? `<div class="mb-3 rounded-md border ${
+              result.timed_out
+                ? "border-amber-200 bg-amber-50"
+                : "border-slate-200 bg-white"
+            } p-3"><strong>${result.timed_out ? "診断時間切れ" : "診断結果"}</strong><p class="mt-1">${escapeHtml(
+              result.message
+            )}</p></div>`
+          : result.timed_out && (diagnosticHtml || issueHtml)
+            ? '<p class="mb-3 rounded-md border border-amber-200 bg-amber-50 p-3">追加の診断は時間切れです。上記の検出済みの原因は確認できています。</p>'
+            : "";
+        const recommendationHtml = (result.recommendations || []).length
+          ? `<div class="mb-3 rounded-md border border-blue-200 bg-blue-50 p-3">
+              <strong>変更案</strong>
+              <ul class="mt-2 list-disc pl-5">${(result.recommendations || [])
+                .map(
+                  (item) =>
+                    `<li><strong>${escapeHtml(item.title || "変更案")}</strong>: ${escapeHtml(
+                      item.message || ""
+                    )}</li>`
+                )
+                .join("")}</ul>
+            </div>`
+          : "";
+        const checkedHtml = (result.checked_constraints || []).length
+          ? `<details class="mb-3 rounded-md border border-slate-200 bg-white p-3">
+              <summary class="cursor-pointer font-semibold">確認した条件</summary>
+              <ul class="mt-2 list-disc pl-5">${(result.checked_constraints || [])
+                .map((item) => {
+                  const details = [
+                    item.message || "",
+                    item.member_shifts?.length ? `対象勤務: ${item.member_shifts.join(" / ")}` : ""
+                  ].filter(Boolean);
+                  return `<li>${escapeHtml(details.join("、"))}</li>`;
+                })
+                .join("")}</ul>
+            </details>`
+          : "";
+        const repairOptions = result.repair_options?.length
+          ? result.repair_options.filter((option) => option.verified)
+          : [];
+        const suggestionHtml = repairOptions.length
+          ? `<div class="mb-3 rounded-md border border-emerald-200 bg-emerald-50 p-3">
+              <strong>検証済み修正案</strong>
+              <p class="mt-1 text-sm">以下は診断用生成で、全条件を満たすことを実際に確認した案です。勤務希望は自動変更されません。</p>
+              <ol class="mt-3 space-y-3">${repairOptions
+              .map(
+                (suggestion) => `<li class="rounded-md border border-emerald-200 bg-white p-3">
+                  <strong>${escapeHtml(suggestion.message)}</strong>
+                  <ul class="mt-2 list-disc pl-5">${suggestion.changes
+                    .map((change) => {
+                      const datePrefix = change.target_date
+                        ? `${escapeHtml(change.target_date)}: `
+                        : "";
+                      return `<li>${escapeHtml(change.employee_name)} ${datePrefix}${escapeHtml(
+                        change.from
+                      )} → ${escapeHtml(change.to)}</li>`;
+                    })
+                    .join("")}</ul>
+                  ${suggestion.reason ? `<p class="mt-2 text-sm">根拠: ${escapeHtml(suggestion.reason)}</p>` : ""}
+                  ${suggestion.impact ? `<p class="mt-1 text-sm">影響: ${escapeHtml(suggestion.impact)}</p>` : ""}
+                </li>`
+              )
+              .join("")}</ol>
+            </div>`
+          : "";
+        byId("warning-list").innerHTML =
+          diagnosticHtml ||
+          issueHtml ||
+          summaryHtml ||
+          warningHtml ||
+          recommendationHtml ||
+          checkedHtml ||
+          suggestionHtml
+            ? `${diagnosticHtml}${issueHtml}${summaryHtml}${suggestionHtml}${warningHtml}${recommendationHtml}${checkedHtml}`
+            : `<p>${escapeHtml(
+                result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
+              )}</p>`;
+        if (!result.done) {
+          if (repairOptions.length) button.textContent = "追加案を探索中...";
+          continue;
+        }
+        status.textContent = `診断完了 ${result.elapsed_seconds ?? Math.round(
+          (Date.now() - startedAt) / 1000
+        )}秒` + (result.diagnostic_stats
+          ? ` / 単独変更${result.diagnostic_stats.single_probes || 0}通り・組み合わせ${result.diagnostic_stats.combination_probes || 0}通りを確認`
+          : "");
+        break;
+      }
     } catch (error) {
+      if (epoch !== this.diagnosticEpoch) return;
       this.renderGenerationRelaxationCandidates([]);
       showMessage(error instanceof Error ? error.message : "診断できませんでした。", "error");
       status.textContent = "診断に失敗しました。";

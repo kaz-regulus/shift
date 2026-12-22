@@ -58,11 +58,12 @@ function todayValue(): string {
 }
 
 function normalizeGroupName(name: string): string {
-  const normalized = name
-    .replace(weekdayNamePattern, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const normalized = name.replace(/\s+/g, " ").trim();
   return normalized || defaultGroupName;
+}
+
+function normalizeLegacyGroupName(name: string): string {
+  return normalizeGroupName(name.replace(weekdayNamePattern, " "));
 }
 
 function weekdayLabel(weekday: number): string {
@@ -79,7 +80,7 @@ function sortedUniqueStrings(values: string[]): string[] {
 
 function weekdayGroupKey(rule: StaffingGroupRule): string {
   return [
-    normalizeGroupName(rule.name),
+    normalizeLegacyGroupName(rule.name),
     sortedUniqueStrings(rule.member_shift_type_ids).join(","),
     rule.min_count,
     String(rule.active)
@@ -103,7 +104,7 @@ export function buildStaffingGroupDraftsFromRules(
     if (!group) {
       group = {
         id: `group:${weekdayGroups.length + 1}`,
-        name: normalizeGroupName(rule.name),
+        name: normalizeLegacyGroupName(rule.name),
         member_shift_type_ids: [...rule.member_shift_type_ids],
         weekdays: [],
         min_count: rule.min_count,

@@ -35,5 +35,10 @@ export async function api<T>(url: string, options: RequestInit = {}): Promise<T>
       details || errors || payload.error || payload.message || "処理に失敗しました";
     throw new ApiRequestError(message, payload as Record<string, unknown>);
   }
+  if (options.method && options.method !== "GET" &&
+      /^\/api\/(employees|capabilities|part-time-patterns|shift-types|staffing|periods|versions|excel|settings|sync\/pull|backups\/restore)/.test(url) &&
+      !/\/(diagnose|diagnostic-jobs|generate-jobs|precheck)$/.test(url)) {
+    window.dispatchEvent(new Event("shiftplanner:inputs-saved"));
+  }
   return payload as T;
 }

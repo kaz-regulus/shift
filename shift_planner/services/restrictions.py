@@ -200,6 +200,7 @@ def shift_restriction_reasons(
     phase: int = 1,
     request_mode: bool = False,
     ignore_employee_bans: bool = False,
+    ignore_floor_restriction: bool = False,
 ) -> list[ShiftRestrictionReason]:
     reasons: list[ShiftRestrictionReason] = []
     if shift.category == ShiftCategory.ABSENCE:
@@ -270,13 +271,16 @@ def shift_restriction_reasons(
                     suggestion="職員詳細の「ヤ」を確認してください。",
                 )
             )
-    if not is_floor_allowed(employee, shift, phase=phase, request_mode=request_mode):
+    if not ignore_floor_restriction and not is_floor_allowed(
+        employee, shift, phase=phase, request_mode=request_mode
+    ):
         reasons.append(
             ShiftRestrictionReason(
                 code="FLOOR_NOT_ALLOWED",
                 restriction_type="所属",
-                reason=f"所属外の勤務「{shift.symbol}」です",
+                reason=f"所属外の勤務「{shift.symbol}」",
                 suggestion="職員の所属または勤務区分の所属を確認してください。",
+                overridable_by_request=True,
             )
         )
     return reasons
@@ -291,6 +295,7 @@ def is_shift_allowed(
     phase: int = 1,
     request_mode: bool = False,
     ignore_employee_bans: bool = False,
+    ignore_floor_restriction: bool = False,
 ) -> bool:
     return not shift_restriction_reasons(
         context,
@@ -300,4 +305,5 @@ def is_shift_allowed(
         phase=phase,
         request_mode=request_mode,
         ignore_employee_bans=ignore_employee_bans,
+        ignore_floor_restriction=ignore_floor_restriction,
     )

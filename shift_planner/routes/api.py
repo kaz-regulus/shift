@@ -1427,6 +1427,14 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
             )
         ).all()
     }
+    part_nth_defaults = {
+        (item.employee_id, item.nth, item.weekday): item
+        for item in session.scalars(
+            select(EmployeePartNthWeekdayDefault).where(
+                EmployeePartNthWeekdayDefault.employee_id.in_(employee_ids)
+            )
+        ).all()
+    }
     for payload in payloads:
         if not period.start_date <= payload.target_date <= period.end_date:
             return jsonify({"error": "希望日が対象期間外です"}), 400
@@ -1484,7 +1492,15 @@ def replace_requests(period_id: str) -> Response | tuple[Response, int]:
         )
     )
     for payload in payloads:
-        default = part_defaults.get((payload.employee_id, payload.target_date.weekday()))
+        default = part_nth_defaults.get(
+            (
+                payload.employee_id,
+                ((payload.target_date.day - 1) // 7) + 1,
+                payload.target_date.weekday(),
+            )
+        )
+        if default is None:
+            default = part_defaults.get((payload.employee_id, payload.target_date.weekday()))
         source = (
             "PART_DEFAULT"
             if default
@@ -1721,29 +1737,78 @@ def get_generate_job(job_id: str) -> Response | tuple[Response, int]:
     return jsonify(job.to_dict())
 
 
+@api.post("/generation-jobs/<job_id>/<action>")
+def generation_action(job_id, action):
+    from shift_planner.services.generation_jobs import get_generation_job, adopt_improvement
+    job = get_generation_job(job_id)
+    if not job or action not in {"stop", "adopt"}:
+        return not_found("生成ジョブがありません")
+    if action == "stop":
+        job.control.stop()
+        return jsonify(stopped=True)
+    try:
+        body = request.get_json(silent=True) or {}
+        return jsonify(version=adopt_improvement(job, body.get("version_id")))
+    except (ValueError, RuntimeError) as error:
+        get_session().rollback()
+        return jsonify(error=str(error)), 409
+
+
+@api.post("/periods/<period_id>/diagnostic-jobs")
+def start_diagnostic_job(period_id):
+    from shift_planner.services.diagnostic_jobs import start
+    return jsonify(job_id=start(current_app._get_current_object(), period_id)), 202
+
+
+@api.route("/diagnostic-jobs/<job_id>", methods=["GET", "DELETE"])
+def diagnostic_job(job_id):
+    from shift_planner.services.diagnostic_jobs import read
+    result = read(job_id, request.method == "DELETE")
+    if result is None:
+        return not_found("診断結果がありません。再診断してください。")
+    return jsonify(result)
+
+
 @api.post("/periods/<period_id>/diagnose")
 def diagnose(period_id: str) -> Response | tuple[Response, int]:
     from shift_planner.services.diagnostics import diagnose_infeasible
 
     session = get_session()
-    holiday_adjustments = adjust_period_holiday_targets_to_fixed_requests(session, period_id)
-    paid_leave_adjustments = adjust_period_paid_leave_targets_to_fixed_requests(
-        session, period_id
-    )
-    session.commit()
-    result = diagnose_infeasible(
-        period_id,
-        time_limit_seconds=current_app.config["APP_CONFIG"].diagnostic_time_limit_seconds,
-    )
-    session.commit()
+    # Preview generation's target adjustments without persisting diagnostic work.
+    preview = session.begin_nested()
+    try:
+        holiday_adjustments = adjust_period_holiday_targets_to_fixed_requests(session, period_id)
+        paid_leave_adjustments = adjust_period_paid_leave_targets_to_fixed_requests(
+            session, period_id
+        )
+        session.flush()
+        from shift_planner.services.search_control import active_search
+        snapshot = None
+        limit = current_app.config["APP_CONFIG"].diagnostic_time_limit_seconds
+        if active_search.get():
+            try:
+                ensure_period_employee_settings(session, period_id)
+                snapshot = load_context(session, period_id)
+                for previous in snapshot.previous_assignments.values():
+                    _ = previous.shift_type
+                session.expunge_all()
+            except SchedulingInputError:
+                pass
+        if snapshot is None:
+            result = diagnose_infeasible(period_id, time_limit_seconds=limit)
+    finally:
+        preview.rollback()
+    if snapshot is not None:
+        result = diagnose_infeasible(period_id, time_limit_seconds=limit, snapshot=snapshot)
+    result["adjustments_preview_only"] = True
     result["holiday_adjustments"] = holiday_adjustments
     result["holiday_adjustment_message"] = _format_holiday_adjustment_message(
         holiday_adjustments
-    )
+    ).replace("補正しました。", "補正して試算しました（設定は変更していません）。")
     result["paid_leave_adjustments"] = paid_leave_adjustments
     result["paid_leave_adjustment_message"] = _format_paid_leave_adjustment_message(
         paid_leave_adjustments
-    )
+    ).replace("補正しました。", "補正して試算しました（設定は変更していません）。")
     return jsonify(result)
 
 

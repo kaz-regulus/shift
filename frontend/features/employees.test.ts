@@ -87,6 +87,7 @@ describe("employees tab copy", () => {
     expect(employeesFeature).toContain("employee-flag-badge");
     expect(employeesFeature).toContain("can_extra_early");
     expect(employeesFeature).toContain("can_auto_half_day");
+    expect(employeesFeature).toContain("ignore_holiday_target");
     expect(employeesFeature).toContain("default_paid_leave_target_units > 0");
     expect(employeesFeature).toContain("has_restrictions");
     expect(employeesFeature).toContain("has_weekday_defaults");
@@ -220,6 +221,9 @@ describe("employees tab copy", () => {
     expect(employeesTemplate).toContain("必須人数にカウントしない");
     expect(employeesFeature).toContain(
       '["employee-excluded-from-staffing-count", "excluded_from_staffing_count"]'
+    );
+    expect(employeesFeature).toContain(
+      '["employee-ignore-holiday-target", "ignore_holiday_target"]'
     );
     expect(employeesFeature).toContain(
       '["employee-can-auto-half-day", "can_auto_half_day"]'

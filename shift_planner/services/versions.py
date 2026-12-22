@@ -20,6 +20,7 @@ from shift_planner.domain import (
 from shift_planner.models import Assignment, ScheduleVersion, ScheduleWarning, ShiftType
 from shift_planner.schemas import AbsencePayload, EditVersionPayload, LocalRegeneratePayload
 from shift_planner.services.scheduling_context import SchedulingInputError, load_context
+from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.seed import ensure_system_shift_types
 from shift_planner.services.solver import generate_schedule
 from shift_planner.services.restrictions import is_shift_allowed
@@ -830,7 +831,7 @@ def _absence_holiday_target_adjustment(
         item for item in context.employees if item.id == payload.employee_id
     )
     setting = context.settings[payload.employee_id]
-    if employee.employment_type == EmploymentType.PART_TIME:
+    if not enforces_holiday_target(employee):
         return {
             "employee_id": payload.employee_id,
             "deducted_units": 0,
@@ -861,7 +862,7 @@ def _holiday_feasibility_issues(
     issues: list[dict[str, Any]] = []
     shifts = context.shifts_by_id
     for employee in context.employees:
-        if employee.employment_type == EmploymentType.PART_TIME:
+        if not enforces_holiday_target(employee):
             continue
         target_units = holiday_target_overrides.get(
             employee.id,

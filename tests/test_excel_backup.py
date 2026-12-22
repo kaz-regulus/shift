@@ -2,7 +2,7 @@
 
 import shutil
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 
@@ -91,7 +91,7 @@ def test_request_template(app: Flask, simple_period: str) -> None:
     with app.app_context():
         path = build_request_template(simple_period)
         assert path is not None
-        workbook = load_workbook(path, read_only=True)
+        workbook = load_workbook(path)
         sheet = workbook["希望"]
         assert path.name.startswith("勤務希望_202607_2026-07-16_2026-08-15")
         assert sheet.cell(1, 1).value == "勤務希望テンプレート"
@@ -99,9 +99,19 @@ def test_request_template(app: Flask, simple_period: str) -> None:
         assert sheet.cell(1, 3).value == "対象期間"
         assert sheet.cell(1, 4).value == "2026-07-16～2026-08-15"
         assert sheet.max_column == 33
-        assert sheet.max_row == 5
-        assert sheet.cell(3, 1).value == "__EXTERNAL_NIGHT_LEADER__"
-        assert sheet.cell(3, 2).value == "外部夜勤リーダー"
+        assert sheet.max_row == 6
+        assert sheet.cell(2, 3).value == datetime(2026, 7, 16)
+        assert sheet.cell(2, 3).number_format == "dd"
+        assert sheet.cell(2, 19).value == datetime(2026, 8, 1)
+        assert sheet.cell(2, 19).number_format == "dd"
+        assert sheet.cell(3, 1).value == "曜日"
+        assert sheet.cell(3, 2).value == "曜日"
+        assert sheet.cell(3, 3).value == "木"
+        assert sheet.cell(3, 19).value == "土"
+        assert sheet.cell(4, 1).value == "__EXTERNAL_NIGHT_LEADER__"
+        assert sheet.cell(4, 2).value == "外部夜勤リーダー"
+        assert sheet.freeze_panes == "C4"
+        assert sheet.column_dimensions["C"].width == 5
 
 
 def test_request_template_includes_external_night_leaders(
@@ -123,9 +133,65 @@ def test_request_template_includes_external_night_leaders(
         workbook = load_workbook(path, read_only=True)
         sheet = workbook["希望"]
 
-        assert sheet.cell(3, 1).value == "__EXTERNAL_NIGHT_LEADER__"
-        assert sheet.cell(3, 2).value == "外部夜勤リーダー"
-        assert sheet.cell(3, 4).value == "外部A"
+        assert sheet.cell(4, 1).value == "__EXTERNAL_NIGHT_LEADER__"
+        assert sheet.cell(4, 2).value == "外部夜勤リーダー"
+        assert sheet.cell(4, 4).value == "外部A"
+
+
+def test_request_import_rejects_mismatched_weekday(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        template = build_request_template(simple_period)
+        assert template is not None
+        workbook = load_workbook(template)
+        sheet = workbook["希望"]
+        sheet.cell(3, 3).value = "金"
+        stream = BytesIO()
+        workbook.save(stream)
+        stream.seek(0)
+
+        result = import_request_workbook(simple_period, stream)
+
+        assert result["success"] is False
+        assert result["errors"] == [
+            "C列の曜日が対象期間と一致しません（期待: 木、入力: 金）"
+        ]
+
+
+def test_request_import_accepts_legacy_template_without_weekday_row(
+    app: Flask, simple_period: str
+) -> None:
+    with app.app_context():
+        session = get_session()
+        template = build_request_template(simple_period)
+        assert template is not None
+        workbook = load_workbook(template)
+        sheet = workbook["希望"]
+        sheet.delete_rows(3)
+        employee_row = next(
+            row
+            for row in range(4, sheet.max_row + 1)
+            if sheet.cell(row, 2).value != "外部夜勤リーダー"
+        )
+        employee_id = sheet.cell(employee_row, 1).value
+        sheet.cell(employee_row, 3).value = "休"
+        stream = BytesIO()
+        workbook.save(stream)
+        stream.seek(0)
+
+        result = import_request_workbook(simple_period, stream)
+
+        assert result["success"] is True
+        request = session.scalar(
+            select(ShiftRequest).where(
+                ShiftRequest.period_id == simple_period,
+                ShiftRequest.employee_id == employee_id,
+                ShiftRequest.target_date == date(2026, 7, 16),
+            )
+        )
+        assert request is not None
+        assert request.request_type == RequestType.OFF
 
 
 def test_request_import_accepts_inactive_employee_requests(
@@ -151,10 +217,10 @@ def test_request_import_accepts_inactive_employee_requests(
         assert template is not None
         workbook = load_workbook(template)
         sheet = workbook["希望"]
-        assert sheet.max_row == 5
-        assert sheet.cell(4, 1).value == inactive.id
-        assert sheet.cell(5, 1).value == active.id
-        sheet.cell(5, 3).value = "有"
+        assert sheet.max_row == 6
+        assert sheet.cell(5, 1).value == inactive.id
+        assert sheet.cell(6, 1).value == active.id
+        sheet.cell(6, 3).value = "有"
         stream = BytesIO()
         workbook.save(stream)
         stream.seek(0)
@@ -190,11 +256,11 @@ def test_request_template_hides_employees_outside_employment_period(
         workbook = load_workbook(template)
         sheet = workbook["希望"]
 
-        employee_ids = [sheet.cell(row, 1).value for row in range(4, sheet.max_row + 1)]
+        employee_ids = [sheet.cell(row, 1).value for row in range(5, sheet.max_row + 1)]
         assert retired_before.id not in employee_ids
         assert mid_retiree.id in employee_ids
 
-        mid_row = employee_ids.index(mid_retiree.id) + 3
+        mid_row = employee_ids.index(mid_retiree.id) + 5
         assert sheet.cell(mid_row, 7).value is None
         assert sheet.cell(mid_row, 8).value is None
 
@@ -214,7 +280,7 @@ def test_request_import_rejects_values_outside_employment_period(
         sheet = workbook["希望"]
         target_row = next(
             row
-            for row in range(4, sheet.max_row + 1)
+            for row in range(5, sheet.max_row + 1)
             if sheet.cell(row, 1).value == employee.id
         )
         sheet.cell(target_row, 8).value = "休"
@@ -252,12 +318,12 @@ def test_request_import_rejects_request_day_shifts_for_wrong_employment_type(
         sheet = workbook["希望"]
         full_time_row = next(
             row
-            for row in range(4, sheet.max_row + 1)
+            for row in range(5, sheet.max_row + 1)
             if sheet.cell(row, 1).value == full_time.id
         )
         part_time_row = next(
             row
-            for row in range(4, sheet.max_row + 1)
+            for row in range(5, sheet.max_row + 1)
             if sheet.cell(row, 1).value == part_time.id
         )
         sheet.cell(full_time_row, 3).value = "☆"
@@ -291,9 +357,9 @@ def test_request_import_replaces_external_night_leaders_from_template(
         assert template is not None
         workbook = load_workbook(template)
         sheet = workbook["希望"]
-        sheet.cell(3, 3).value = "新リーダー1"
-        sheet.cell(3, 4).value = ""
-        sheet.cell(3, 5).value = "新リーダー3"
+        sheet.cell(4, 3).value = "新リーダー1"
+        sheet.cell(4, 4).value = ""
+        sheet.cell(4, 5).value = "新リーダー3"
         stream = BytesIO()
         workbook.save(stream)
         stream.seek(0)
@@ -330,7 +396,7 @@ def test_request_import_without_external_row_preserves_external_night_leaders(
         assert template is not None
         workbook = load_workbook(template)
         sheet = workbook["希望"]
-        sheet.delete_rows(3)
+        sheet.delete_rows(4)
         stream = BytesIO()
         workbook.save(stream)
         stream.seek(0)

@@ -3,9 +3,9 @@ from __future__ import annotations
 import os
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from collections.abc import Callable
 from typing import Any
 
 from ortools.sat.python import cp_model
@@ -29,18 +29,26 @@ from shift_planner.models import (
     ScheduleWarning,
     ShiftType,
 )
+from shift_planner.services.half_day_policy import (
+    AUTO_HALF_HOLIDAY_CODES,
+    MAX_HALF_HOLIDAY_ASSIGNMENTS,
+    auto_half_holiday_limit,
+    can_auto_half_holiday,
+)
+from shift_planner.services.holiday_policy import enforces_holiday_target
+from shift_planner.services.period_settings import ensure_period_employee_settings
+from shift_planner.services.request_day_shifts import (
+    is_full_time_request_day_allowed_by_default,
+    is_weekday_default_shift_request,
+)
+from shift_planner.services.request_staffing import request_only_staffing_minimums
 from shift_planner.services.restrictions import (
     SYSTEM_CATEGORIES,
     is_explicit_shift_request,
     is_shift_allowed,
-    shift_restriction_reasons,
     shift_matches_target,
+    shift_restriction_reasons,
 )
-from shift_planner.services.period_settings import ensure_period_employee_settings
-from shift_planner.services.request_day_shifts import (
-    is_full_time_request_day_allowed_by_default,
-)
-from shift_planner.services.request_staffing import request_only_staffing_minimums
 from shift_planner.services.scheduling_context import (
     SchedulingContext,
     SchedulingInputError,
@@ -54,14 +62,6 @@ from shift_planner.services.scheduling_context import (
 )
 from shift_planner.services.shift_helpers import is_extra_early_shift
 
-
-AUTO_HALF_HOLIDAY_CODES = {
-    "EARLY_REST",
-    "REST_EARLY",
-    "SHIFT_EARLY_REST",
-    "SHIFT_REST_EARLY",
-}
-MAX_HALF_HOLIDAY_ASSIGNMENTS = 2
 REQUEST_ONLY_HALF_DAY_CODES = {
     "PAID_EARLY",
 }
@@ -127,9 +127,30 @@ def _unavailable_shift_issue(
         phase=phase,
         request_mode=True,
         ignore_employee_bans=explicit_request,
+        ignore_floor_restriction=explicit_request,
     )
-    reason = "、".join(item.reason for item in reasons) or "他の固定条件と競合しています"
-    suggestion = " ".join(dict.fromkeys(item.suggestion for item in reasons))
+    reason_messages = [item.reason for item in reasons]
+    suggestions = [item.suggestion for item in reasons]
+    restriction_type = reasons[0].restriction_type if reasons else "固定条件"
+    request = context.requests.get((employee.id, target_date))
+    weekday_default_request = is_weekday_default_shift_request(request, shift.id)
+    if (
+        shift.request_only
+        and not explicit_request
+        and not weekday_default_request
+        and not is_full_time_request_day_allowed_by_default(context, employee, shift)
+    ):
+        source_label = "曜日既定" if request and request.source == "PART_DEFAULT" else "固定条件"
+        reason_messages.append(
+            f"{source_label}で指定されていますが、この勤務は「希望時のみ生成」が有効です"
+        )
+        suggestions.append(
+            "曜日既定として使う場合は勤務区分の「希望のみ」を無にするか、勤務希望表で明示入力してください。"
+        )
+        if not reasons:
+            restriction_type = "希望時のみ生成"
+    reason = "、".join(reason_messages) or "他の固定条件と競合しています"
+    suggestion = " ".join(dict.fromkeys(suggestions))
     return {
         "code": code,
         "severity": "ERROR",
@@ -138,11 +159,11 @@ def _unavailable_shift_issue(
         "target_date": target_date.isoformat(),
         "shift_type_id": shift.id,
         "shift_symbol": shift.symbol,
-        "restriction_type": reasons[0].restriction_type if reasons else "固定条件",
+        "restriction_type": restriction_type,
         "reason": reason,
         "message": (
             f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
-            f"{reason}のため配置できません。"
+            f"{reason}。配置できません。"
         ),
         "suggestion": suggestion or "勤務希望、固定勤務、禁止設定を確認してください。",
     }
@@ -182,6 +203,7 @@ def _no_assignable_shift_issue(
             phase=phase,
             request_mode=explicit_request,
             ignore_employee_bans=explicit_request,
+            ignore_floor_restriction=explicit_request,
         ):
             if reason.restriction_type not in restriction_types:
                 restriction_types.append(reason.restriction_type)
@@ -264,6 +286,9 @@ def _eligible_shift(
         return is_explicit_shift_request(request, shift.id)
 
     def has_part_weekly_default_shift() -> bool:
+        request = context.requests.get((employee.id, target_date))
+        if is_weekday_default_shift_request(request, shift.id):
+            return True
         if (employee.id, target_date) in context.part_default_suppressions:
             return False
         pattern = context.part_patterns.get((employee.id, target_date.weekday()))
@@ -276,6 +301,7 @@ def _eligible_shift(
         if (
             shift.request_only
             and not has_explicit_shift_request()
+            and not has_part_weekly_default_shift()
             and not is_full_time_request_day_allowed_by_default(context, employee, shift)
         ):
             return False
@@ -287,6 +313,7 @@ def _eligible_shift(
             phase=phase,
             request_mode=True,
             ignore_employee_bans=has_explicit_shift_request(),
+            ignore_floor_restriction=has_explicit_shift_request(),
         )
     override_key = (employee.id, target_date)
     if override_key in request_overrides and request_overrides[override_key] == shift.id:
@@ -302,6 +329,7 @@ def _eligible_shift(
             phase=phase,
             request_mode=True,
             ignore_employee_bans=True,
+            ignore_floor_restriction=True,
         )
     if has_part_weekly_default_shift():
         return is_shift_allowed(
@@ -315,7 +343,7 @@ def _eligible_shift(
         return False
     if shift.code in AUTO_HALF_HOLIDAY_CODES:
         if (
-            employee.can_auto_half_day
+            can_auto_half_holiday(context, employee)
             and shift.holiday_units == 1
             and shift.paid_leave_units == 0
             and (employee.id, target_date) not in context.requests
@@ -353,6 +381,60 @@ def _group_credited_shift_ids_by_date(context: SchedulingContext) -> dict[date, 
             if credited_id:
                 credited_by_date[group.target_date].add(credited_id)
     return credited_by_date
+
+
+def staffing_count_bounds(
+    context: SchedulingContext,
+    replacement_additions: dict[tuple[date, str], int] | None = None,
+) -> dict[tuple[date, str], tuple[int, bool]]:
+    """Return each credited shift's minimum and whether its count is exact."""
+    if replacement_additions is None:
+        replacement_additions = part_replacement_additions(context)
+    minimums = request_only_staffing_minimums(context)
+    credited_ids = {
+        credited for shift in context.shifts
+        if (credited := shift.credited_shift_id()) is not None
+    }
+    flexible_ids = {
+        credited for shift in context.shifts
+        if shift.allow_without_staffing_rule
+        and (credited := shift.credited_shift_id()) is not None
+    }
+    group_ids = _group_credited_shift_ids_by_date(context)
+    bounds = {}
+    for day in context.dates:
+        for credited_id in sorted(credited_ids):
+            key = (day, credited_id)
+            exact = key in context.staffing or not (
+                credited_id in flexible_ids or credited_id in group_ids.get(day, set())
+            )
+            required = context.staffing.get(key, 0) if exact else 0
+            bounds[key] = (
+                max(required + replacement_additions.get(key, 0), minimums.get(key, 0)),
+                exact,
+            )
+    return bounds
+
+
+def night_recovery_shift_ids(
+    context: SchedulingContext, employee: Employee, recovery_date: date, phase: int,
+) -> set[str]:
+    """Share the night -> post-night -> rest/paid/allowed-work alternatives."""
+    codes = context.shifts_by_code
+    result = {
+        shift.id for shift in (
+            codes.get("REST") or codes.get("SHIFT_REST"),
+            codes.get("PAID") or codes.get("SHIFT_PAID_LEAVE"),
+        ) if shift is not None
+    }
+    request = context.requests.get((employee.id, recovery_date))
+    if employee.can_after_night_work and request and request.shift_type_id:
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if shift and shift.category in {ShiftCategory.EARLY, ShiftCategory.DAY, ShiftCategory.LATE}:
+            result.add(shift.id)
+    elif employee.can_after_night_work and phase >= 4:
+        result.update(shift.id for shift in context.shifts if shift.category == ShiftCategory.EARLY)
+    return result
 
 
 def _staffing_group_shortfalls(
@@ -421,6 +503,10 @@ def solve_context(
     progress_callback: ProgressCallback | None = None,
 ) -> SolveResult:
     started = time.monotonic()
+    from shift_planner.services.search_control import active_search
+    control = active_search.get()
+    if control:
+        control.check()
     model = cp_model.CpModel()
     shifts_by_id = context.shifts_by_id
     shifts_by_code = context.shifts_by_code
@@ -447,6 +533,7 @@ def solve_context(
     employee_holiday_terms: dict[str, list[cp_model.LinearExpr]] = defaultdict(list)
     employee_paid_terms: dict[str, list[cp_model.LinearExpr]] = defaultdict(list)
     employee_half_holiday_vars: dict[str, list[cp_model.IntVar]] = defaultdict(list)
+    employee_auto_half_holiday_vars: dict[str, list[cp_model.IntVar]] = defaultdict(list)
     day_variables: dict[tuple[str, date], list[cp_model.IntVar]] = defaultdict(list)
     paid_shortfalls: list[cp_model.IntVar] = []
     night_deviations: list[cp_model.IntVar] = []
@@ -455,80 +542,87 @@ def solve_context(
     auto_half_holiday_penalties: list[cp_model.IntVar] = []
     staffing_group_shortfall_penalties: list[cp_model.IntVar] = []
 
+    # Only plain days share eligibility. Keep the cache local to this model/phase.
+    weekday_sensitive = {row[0] for row in context.weekday_bans | context.weekday_category_bans}
     for employee in context.employees:
+        ordinary = None
         for target_date in context.dates:
             if not employee.is_available(target_date):
                 continue
-            for shift in context.shifts:
-                if _eligible_shift(
-                    context,
-                    employee,
-                    target_date,
-                    shift,
-                    phase,
-                    request_overrides,
-                ):
-                    variable = model.new_bool_var(
-                        f"x_{employee.code}_{target_date.isoformat()}_{shift.code}"
+            key = employee.id, target_date
+            reusable = (employee.id not in weekday_sensitive and key not in context.requests
+                        and key not in context.fixed_assignments and key not in request_overrides
+                        and (employee.id, target_date.weekday()) not in context.part_patterns
+                        and key not in context.part_default_suppressions)
+            candidates = ordinary if reusable else None
+            if candidates is None:
+                candidates = [s for s in context.shifts if _eligible_shift(
+                    context, employee, target_date, s, phase, request_overrides)]
+                if reusable:
+                    ordinary = candidates
+            for shift in candidates:
+                variable = model.new_bool_var(
+                    f"x_{employee.code}_{target_date.isoformat()}_{shift.code}"
+                )
+                variables[(employee.id, target_date, shift.id)] = variable
+                variables_by_date_shift[(target_date, shift.id)].append(variable)
+                employee_variables_by_date_shift[(target_date, shift.id)].append(
+                    (employee.id, variable)
+                )
+                credited_shift_id = shift.credited_shift_id()
+                if credited_shift_id:
+                    variables_by_date_credited[(target_date, credited_shift_id)].append(
+                        variable
                     )
-                    variables[(employee.id, target_date, shift.id)] = variable
-                    variables_by_date_shift[(target_date, shift.id)].append(variable)
-                    employee_variables_by_date_shift[(target_date, shift.id)].append(
-                        (employee.id, variable)
+                if not employee.excluded_from_staffing_count:
+                    countable_variables_by_date_shift[(target_date, shift.id)].append(
+                        variable
                     )
-                    credited_shift_id = shift.credited_shift_id()
+                    countable_employee_variables_by_date_shift[
+                        (target_date, shift.id)
+                    ].append((employee.id, variable))
                     if credited_shift_id:
-                        variables_by_date_credited[(target_date, credited_shift_id)].append(
-                            variable
-                        )
-                    if not employee.excluded_from_staffing_count:
-                        countable_variables_by_date_shift[(target_date, shift.id)].append(
-                            variable
-                        )
-                        countable_employee_variables_by_date_shift[
-                            (target_date, shift.id)
-                        ].append((employee.id, variable))
-                        if credited_shift_id:
-                            countable_variables_by_date_credited[
-                                (target_date, credited_shift_id)
-                            ].append(variable)
-                    employee_category_vars[(employee.id, shift.category)].append(variable)
-                    if shift.counts_as_work_day:
-                        employee_date_work_vars[(employee.id, target_date)].append(variable)
-                    elif shift.category != ShiftCategory.ABSENCE:
-                        employee_date_non_work_vars[(employee.id, target_date)].append(variable)
-                    if shift.holiday_units:
-                        employee_holiday_terms[employee.id].append(
-                            shift.holiday_units * variable
-                        )
-                    if shift.paid_leave_units:
-                        employee_paid_terms[employee.id].append(
-                            shift.paid_leave_units * variable
-                        )
+                        countable_variables_by_date_credited[
+                            (target_date, credited_shift_id)
+                        ].append(variable)
+                employee_category_vars[(employee.id, shift.category)].append(variable)
+                if shift.counts_as_work_day:
+                    employee_date_work_vars[(employee.id, target_date)].append(variable)
+                elif shift.category != ShiftCategory.ABSENCE:
+                    employee_date_non_work_vars[(employee.id, target_date)].append(variable)
+                if shift.holiday_units:
+                    employee_holiday_terms[employee.id].append(
+                        shift.holiday_units * variable
+                    )
+                if shift.paid_leave_units:
+                    employee_paid_terms[employee.id].append(
+                        shift.paid_leave_units * variable
+                    )
+                if (
+                    shift.code in AUTO_HALF_HOLIDAY_CODES
+                    and shift.holiday_units == 1
+                    and shift.paid_leave_units == 0
+                ):
+                    employee_half_holiday_vars[employee.id].append(variable)
                     if (
-                        shift.code in AUTO_HALF_HOLIDAY_CODES
-                        and shift.holiday_units == 1
-                        and shift.paid_leave_units == 0
+                        (employee.id, target_date) not in context.requests
+                        and (employee.id, target_date) not in context.fixed_assignments
                     ):
-                        employee_half_holiday_vars[employee.id].append(variable)
-                        if (
-                            (employee.id, target_date) not in context.requests
-                            and (employee.id, target_date) not in context.fixed_assignments
-                        ):
-                            auto_half_holiday_penalties.append(variable)
-                    if is_extra_early_shift(shift):
-                        employee_extra_early_vars[employee.id].append(variable)
-                    if (
-                        employee.primary_floor not in {Floor.COMMON, shift.floor}
-                        and shift.floor not in {Floor.NONE, Floor.COMMON}
-                    ):
-                        relief_penalties.append(50 * variable)
-                    elif employee.primary_floor == Floor.COMMON and shift.floor not in {
-                        Floor.NONE,
-                        Floor.COMMON,
-                    }:
-                        relief_penalties.append(10 * variable)
-                    day_variables[(employee.id, target_date)].append(variable)
+                        auto_half_holiday_penalties.append(variable)
+                        employee_auto_half_holiday_vars[employee.id].append(variable)
+                if is_extra_early_shift(shift):
+                    employee_extra_early_vars[employee.id].append(variable)
+                if (
+                    employee.primary_floor not in {Floor.COMMON, shift.floor}
+                    and shift.floor not in {Floor.NONE, Floor.COMMON}
+                ):
+                    relief_penalties.append(50 * variable)
+                elif employee.primary_floor == Floor.COMMON and shift.floor not in {
+                    Floor.NONE,
+                    Floor.COMMON,
+                }:
+                    relief_penalties.append(10 * variable)
+                day_variables[(employee.id, target_date)].append(variable)
             if not day_variables[(employee.id, target_date)]:
                 issue = _no_assignable_shift_issue(
                     context,
@@ -553,6 +647,7 @@ def solve_context(
         )
 
     boundary_fixed: dict[tuple[str, date], str] = {}
+    boundary_recovery_employees: set[str] = set()
     for employee in context.employees:
         previous_day = context.previous_assignments.get(
             (employee.id, context.period.start_date - timedelta(days=1))
@@ -565,13 +660,19 @@ def solve_context(
             if successor_id:
                 boundary_fixed[(employee.id, context.period.start_date)] = successor_id
         if two_days_before and two_days_before.shift_type.category == ShiftCategory.NIGHT:
-            successor_id = two_days_before.shift_type.successor_day2_id
-            if successor_id:
-                boundary_fixed[(employee.id, context.period.start_date)] = successor_id
+            boundary_recovery_employees.add(employee.id)
         if previous_day and previous_day.is_after_night_work:
             boundary_fixed[(employee.id, context.period.start_date)] = rest_shift.id
     if not context.has_previous_final_version:
         boundary_fixed.update(start_post_night_requests(context))
+
+    for employee_id in boundary_recovery_employees:
+        recovery_vars = [
+            recovery_var
+            for shift in (rest_shift, paid_shift)
+            if (recovery_var := var(employee_id, context.period.start_date, shift.id)) is not None
+        ]
+        model.add(sum(recovery_vars) == 1)
 
     for (employee_id, target_date), shift_id in boundary_fixed.items():
         boundary_var = var(employee_id, target_date, shift_id)
@@ -839,41 +940,17 @@ def solve_context(
 
     # Exact staffing counts, including conditional part-time replacement slots.
     replacement_additions = part_replacement_additions(context)
-    request_only_minimums = request_only_staffing_minimums(context)
     credited_shift_ids = {
         credited_id
         for shift in context.shifts
         if (credited_id := shift.credited_shift_id()) is not None
     }
-    flexible_credited_shift_ids = {
-        credited_id
-        for shift in context.shifts
-        if shift.allow_without_staffing_rule
-        and (credited_id := shift.credited_shift_id()) is not None
-    }
-    group_credited_shift_ids = _group_credited_shift_ids_by_date(context)
-    for target_date in context.dates:
-        for credited_shift_id in credited_shift_ids:
-            explicit_exact_rule = (target_date, credited_shift_id) in context.staffing
-            required = context.staffing.get((target_date, credited_shift_id), 0)
-            additional = replacement_additions.get((target_date, credited_shift_id), 0)
-            requested_minimum = request_only_minimums.get(
-                (target_date, credited_shift_id),
-                0,
-            )
-            credited_vars = countable_variables_by_date_credited.get(
-                (target_date, credited_shift_id), []
-            )
-            flexible_without_exact_rule = not explicit_exact_rule and (
-                credited_shift_id in group_credited_shift_ids.get(target_date, set())
-                or credited_shift_id in flexible_credited_shift_ids
-            )
-            if flexible_without_exact_rule:
-                lower_bound = max(additional, requested_minimum)
-                if lower_bound:
-                    model.add(sum(credited_vars) >= lower_bound)
-                continue
-            model.add(sum(credited_vars) == max(required + additional, requested_minimum))
+    for key, (lower_bound, exact) in staffing_count_bounds(context, replacement_additions).items():
+        credited_vars = countable_variables_by_date_credited.get(key, [])
+        if exact:
+            model.add(sum(credited_vars) == lower_bound)
+        elif lower_bound:
+            model.add(sum(credited_vars) >= lower_bound)
 
     for group in context.staffing_groups:
         group_vars = [
@@ -933,9 +1010,10 @@ def solve_context(
             )
         model.add(sum(candidate_vars) >= requirement.required_count)
 
+    replacements = [s for s in context.shifts if is_part_replacement_shift(s)]
     for employee in context.employees:
         for target_date in context.dates:
-            for replacement_shift in [shift for shift in context.shifts if is_part_replacement_shift(shift)]:
+            for replacement_shift in replacements:
                 replacement_var = var(employee.id, target_date, replacement_shift.id)
                 if replacement_var is None:
                     continue
@@ -957,9 +1035,10 @@ def solve_context(
         if day2 not in context.dates:
             continue
         allowed_day2: list[cp_model.IntVar] = []
-        rest_var = var(employee.id, day2, rest_shift.id)
-        if rest_var is not None:
-            allowed_day2.append(rest_var)
+        for recovery_shift_id in sorted(night_recovery_shift_ids(context, employee, day2, phase)):
+            recovery_var = var(employee.id, day2, recovery_shift_id)
+            if recovery_var is not None:
+                allowed_day2.append(recovery_var)
         request_day2 = context.requests.get((employee.id, day2))
         if employee.can_after_night_work and request_day2 and request_day2.shift_type_id:
             requested_shift = context.shifts_by_id[request_day2.shift_type_id]
@@ -970,7 +1049,6 @@ def solve_context(
             }:
                 requested_var = var(employee.id, day2, requested_shift.id)
                 if requested_var is not None:
-                    allowed_day2.append(requested_var)
                     if day3 in context.dates:
                         day3_rest = var(employee.id, day3, rest_shift.id)
                         if day3_rest is not None:
@@ -981,7 +1059,6 @@ def solve_context(
             ]:
                 early_var = var(employee.id, day2, early_shift.id)
                 if early_var is not None:
-                    allowed_day2.append(early_var)
                     if day3 in context.dates:
                         day3_rest = var(employee.id, day3, rest_shift.id)
                         if day3_rest is not None:
@@ -1011,9 +1088,13 @@ def solve_context(
             employee.id,
             setting.holiday_target_units,
         )
-        if employee.employment_type != EmploymentType.PART_TIME:
+        if enforces_holiday_target(employee):
             model.add(sum(holiday_terms) == holiday_target_units)
         model.add(sum(half_holiday_terms) <= MAX_HALF_HOLIDAY_ASSIGNMENTS)
+        model.add(
+            sum(employee_auto_half_holiday_vars[employee.id])
+            <= auto_half_holiday_limit(context, employee, holiday_target_units)
+        )
         effective_paid_target = max(
             setting.paid_leave_target_units,
             _fixed_paid_leave_units_for_employee(context, employee.id),
@@ -1117,6 +1198,11 @@ def solve_context(
 
                 middle_work = employee_date_work_vars.get((employee.id, triple[1]), [])
                 isolated = model.new_bool_var(f"isolated_{employee.code}_{index}")
+                # Keep the score exact even during the feasibility-only first pass.
+                if not optimize and control and control.first_solution:
+                    model.add(isolated <= rest_indicators[0])
+                    model.add(isolated <= sum(middle_work))
+                    model.add(isolated <= rest_indicators[2])
                 model.add(
                     isolated
                     >= rest_indicators[0] + sum(middle_work) + rest_indicators[2] - 2
@@ -1142,9 +1228,10 @@ def solve_context(
                         model.add(successor >= night_var)
                 if day2 in context.dates:
                     allowed_day2: list[cp_model.IntVar] = []
-                    rest_var = var(employee.id, day2, rest_shift.id)
-                    if rest_var is not None:
-                        allowed_day2.append(rest_var)
+                    for recovery_shift_id in sorted(night_recovery_shift_ids(context, employee, day2, phase)):
+                        recovery_var = var(employee.id, day2, recovery_shift_id)
+                        if recovery_var is not None:
+                            allowed_day2.append(recovery_var)
                     request_day2 = context.requests.get((employee.id, day2))
                     if (
                         employee.can_after_night_work
@@ -1159,7 +1246,6 @@ def solve_context(
                         }:
                             requested_var = var(employee.id, day2, requested_shift.id)
                             if requested_var is not None:
-                                allowed_day2.append(requested_var)
                                 if day3 in context.dates:
                                     day3_rest = var(employee.id, day3, rest_shift.id)
                                     if day3_rest is not None:
@@ -1172,7 +1258,6 @@ def solve_context(
                         ]:
                             early_var = var(employee.id, day2, early_shift.id)
                             if early_var is not None:
-                                allowed_day2.append(early_var)
                                 after_night = model.new_bool_var(
                                     f"after_night_{employee.code}_{target_date.isoformat()}_"
                                     f"{early_shift.code}"
@@ -1197,7 +1282,11 @@ def solve_context(
     for employee in context.employees:
         groups[(employee.primary_floor, employee.employment_type)].append(employee)
     fairness_penalties: list[cp_model.IntVar] = []
-    for group in groups.values():
+    availability = {e.id: sum(e.is_available(d) for d in context.dates) for e in context.employees}
+    # At most 31 days: all pairwise differences fit the original 31*31 bound.
+    score_preview = bool(control and control.first_solution)
+    preview_differences = []
+    for group in groups.values() if optimize or score_preview or len(context.dates) > 31 else ():
         if len(group) < 2:
             continue
         for category in (
@@ -1206,12 +1295,16 @@ def solve_context(
             ShiftCategory.LATE,
             ShiftCategory.NIGHT,
         ):
+            counts = {e.id: sum(employee_category_vars[(e.id, category)]) for e in group}
             for left_index, left in enumerate(group):
                 for right in group[left_index + 1 :]:
-                    left_available = sum(left.is_available(day) for day in context.dates)
-                    right_available = sum(right.is_available(day) for day in context.dates)
-                    left_count = sum(employee_category_vars[(left.id, category)])
-                    right_count = sum(employee_category_vars[(right.id, category)])
+                    left_available = availability[left.id]
+                    right_available = availability[right.id]
+                    left_count = counts[left.id]
+                    right_count = counts[right.id]
+                    if not optimize and len(context.dates) <= 31:
+                        preview_differences.append(left_count * right_available - right_count * left_available)
+                        continue
                     difference = model.new_int_var(
                         0, 31 * 31, f"fair_{left.code}_{right.code}_{category.value}"
                     )
@@ -1229,7 +1322,7 @@ def solve_context(
         if preferred_var is not None:
             change_penalties.append(1 - preferred_var)
 
-    if optimize:
+    if optimize or score_preview:
         objective = (
             sum(relief_penalties) * 1_000_000
             + sum(auto_half_holiday_penalties) * 500_000
@@ -1240,7 +1333,8 @@ def solve_context(
             + sum(staffing_group_shortfall_penalties) * staffing_group_shortfall_weight
             + sum(fairness_penalties)
         )
-        model.minimize(objective)
+        if optimize:
+            model.minimize(objective)
 
     for (employee_id, target_date), shift_id in solver_hints.items():
         if var(employee_id, target_date, shift_id) is None:
@@ -1270,7 +1364,32 @@ def solve_context(
             }
         )
     solve_started = time.monotonic()
-    status = solver.solve(model)
+    callback = None
+    if control:
+        control.check()
+        control.solver = solver
+        if optimize and control.first_solution and not control.preview:
+            class FirstSolution(cp_model.CpSolverSolutionCallback):
+                sent = False
+
+                def on_solution_callback(self):
+                    if self.sent or control.stopped.is_set():
+                        return
+                    self.sent = True
+                    assignments = {(eid, day): sid for (eid, day, sid), var in variables.items()
+                                   if self.value(var)}
+                    control.first_solution(context.input_fingerprint, SolveResult(
+                        status=SolverStatus.FEASIBLE_TIMEOUT, assignments=assignments,
+                        objective=self.objective_value, phase=phase,
+                        elapsed_seconds=time.monotonic() - started,
+                    ))
+            callback = FirstSolution()
+    try:
+        status = solver.solve(model, callback) if callback else solver.solve(model)
+    finally:
+        if control:
+            control.solver = None
+            control.check()
     solver_seconds = time.monotonic() - solve_started
     elapsed = time.monotonic() - started
     if status in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
@@ -1294,7 +1413,9 @@ def solve_context(
             assignments=assignments,
             extra_early=set(),
             staffing_group_shortfalls=staffing_group_shortfalls,
-            objective=solver.objective_value if optimize else None,
+            objective=(solver.objective_value if optimize else
+                       solver.value(objective) + sum(abs(solver.value(d)) for d in preview_differences)
+                       if score_preview else None),
             elapsed_seconds=elapsed,
             model_build_seconds=model_build_seconds,
             solver_seconds=solver_seconds,
@@ -1351,12 +1472,31 @@ def solve_with_relief_stages(
         result.elapsed_seconds = time.monotonic() - started
         return result
 
+    from shift_planner.services.search_control import active_search
+    control = active_search.get()
     for phase in range(1, 6):
         remaining = time_limit_seconds - (time.monotonic() - started)
         if remaining <= 0:
             last_result.elapsed_seconds = time.monotonic() - started
             return last_result
         phase_budget = max(1.0, remaining / (6 - phase))
+        first = None
+        if control and control.first_solution and phase_budget >= 3:
+            # A bounded feasibility pass supplies the first version and a warm start.
+            pass_started = time.monotonic()
+            candidate = record_phase(solve_context(
+                context, phase=phase, time_limit_seconds=min(4, phase_budget / 3),
+                solver_worker_count=solver_worker_count, solver_hints=solver_hints,
+                optimize=False, progress_callback=progress_callback,
+            ))
+            if candidate.status == SolverStatus.INFEASIBLE:
+                last_result = candidate
+                continue
+            if candidate.objective is not None:
+                first = candidate
+                control.first_solution(context.input_fingerprint, first)
+                solver_hints = first.assignments
+            phase_budget = max(1, phase_budget - (time.monotonic() - pass_started))
         last_result = record_phase(
             solve_context(
                 context,
@@ -1378,6 +1518,11 @@ def solve_with_relief_stages(
             SolverStatus.FEASIBLE_TIMEOUT,
         }:
             return last_result
+        if first is not None:
+            first.elapsed_seconds = time.monotonic() - started
+            first.model_build_seconds = total_model_build_seconds
+            first.solver_seconds = total_solver_seconds
+            return first
         if last_result.status == SolverStatus.UNKNOWN_TIMEOUT:
             remaining = time_limit_seconds - (time.monotonic() - started)
             if remaining > 0:
@@ -1568,7 +1713,26 @@ def generate_schedule(
     if result.staffing_group_shortfalls:
         response["staffing_group_shortfalls"] = result.staffing_group_shortfalls
     if result.status in {SolverStatus.SUCCESS, SolverStatus.FEASIBLE_TIMEOUT}:
-        if save:
+        from shift_planner.services.search_control import active_search
+        search = active_search.get()
+        if save and search and search.preview.get("version"):
+            search.check()
+            response["version"] = search.preview["version"]
+            response["performance"]["save_validate_seconds"] = search.preview["save_seconds"]
+            response["performance"]["solver_seconds"] = max(0, round(min(
+                result.solver_seconds, result.elapsed_seconds - result.model_build_seconds
+                - search.preview["save_seconds"]
+            ), 3))
+            if (result.objective is not None and result.objective < search.preview["objective"]
+                    and result.assignments != search.initial):
+                from shift_planner.services.validator import validate_assignment_map
+                if not validate_assignment_map(context, result.assignments, result.extra_early)[0]:
+                    search.improvement = result
+                    response["improvement_available"] = True
+                    response["changed_cells"] = sum(
+                        sid != search.initial.get(key) for key, sid in result.assignments.items()
+                    )
+        elif save:
             save_started = time.monotonic()
             try:
                 if progress_callback:

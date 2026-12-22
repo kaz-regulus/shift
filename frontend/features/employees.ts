@@ -591,7 +591,8 @@ export class EmployeeFeature {
       ["employee-can-extra-early", "can_extra_early"],
       ["employee-can-auto-half-day", "can_auto_half_day"],
       ["employee-cross-floor", "can_cross_floor_support"],
-      ["employee-excluded-from-staffing-count", "excluded_from_staffing_count"]
+      ["employee-excluded-from-staffing-count", "excluded_from_staffing_count"],
+      ["employee-ignore-holiday-target", "ignore_holiday_target"]
     ];
     checks.forEach(([id, field]) => {
       const input = byId<HTMLInputElement>(id);
@@ -1225,6 +1226,7 @@ export class EmployeeFeature {
           can_auto_half_day: true,
           can_cross_floor_support: false,
           excluded_from_staffing_count: false,
+          ignore_holiday_target: false,
           default_holiday_target_units: 0,
           default_paid_leave_target_units: 0
         });

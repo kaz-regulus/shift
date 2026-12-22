@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 from shift_planner.domain import EmploymentType, Floor, ShiftCategory
 from shift_planner.models import Employee, ShiftType
+from shift_planner.services.request_day_shifts import FULL_TIME_REQUEST_DAY_CODE
 from shift_planner.services.restrictions import (
     is_shift_allowed,
     shift_ban_reasons,
     shift_restriction_reasons,
 )
-from shift_planner.services.request_day_shifts import FULL_TIME_REQUEST_DAY_CODE
 
 
 def _employee() -> Employee:
@@ -109,6 +109,44 @@ def test_empty_shift_allow_list_does_not_restrict_work_day_shifts() -> None:
     work = _shift("DAY", ShiftCategory.DAY, counts_as_work_day=True)
 
     assert is_shift_allowed(_context(), employee, date(2026, 7, 1), work)
+
+
+def test_explicit_request_can_ignore_only_floor_restriction() -> None:
+    employee = _employee()
+    employee.primary_floor = Floor.FLOOR_3
+    other_floor = _shift("4_DAY", ShiftCategory.DAY, counts_as_work_day=True)
+    other_floor.floor = Floor.FLOOR_4
+    target_date = date(2026, 7, 1)
+    context = _context()
+
+    assert not is_shift_allowed(context, employee, target_date, other_floor)
+    assert not is_shift_allowed(
+        context,
+        employee,
+        target_date,
+        other_floor,
+        request_mode=True,
+    )
+    assert is_shift_allowed(
+        context,
+        employee,
+        target_date,
+        other_floor,
+        request_mode=True,
+        ignore_floor_restriction=True,
+    )
+
+    employee.can_work_night = False
+    other_floor.category = ShiftCategory.NIGHT
+    reasons = shift_restriction_reasons(
+        context,
+        employee,
+        target_date,
+        other_floor,
+        request_mode=True,
+        ignore_floor_restriction=True,
+    )
+    assert [item.code for item in reasons] == ["NIGHT_NOT_ALLOWED"]
 
 
 def test_full_time_request_day_shift_rejects_part_time_employee() -> None:

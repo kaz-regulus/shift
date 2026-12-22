@@ -1,0 +1,117 @@
+from datetime import date
+from dataclasses import replace
+from types import SimpleNamespace
+import time
+
+from shift_planner.db import get_session
+from shift_planner.domain import EmploymentType, Floor, RequestType, SolverStatus
+from shift_planner.models import Employee, ShiftType, ShiftRequest, SchedulePeriod, PeriodEmployeeSetting
+from shift_planner.services.scheduling_context import load_context
+from shift_planner.services.diagnostic_repairs import staffing_excess_issues, changed_context, probe_repairs, PAID_REQUEST
+
+
+def test_excess_and_paid_repair_are_verified_without_mutation(app, client, simple_period):
+    with app.app_context():
+        session = get_session()
+        period = session.get(SchedulePeriod, simple_period)
+        period.end_date = period.start_date
+        employees = session.query(Employee).order_by(Employee.code).all()
+        third = Employee(code="E03", name="職員C", employment_type=EmploymentType.FULL_TIME,
+                         primary_floor=Floor.FLOOR_3, night_min=0, night_target=0, night_max=0)
+        session.add(third)
+        session.flush()
+        session.add(PeriodEmployeeSetting(period_id=period.id, employee_id=third.id,
+                                         holiday_target_units=0, paid_leave_target_units=0))
+        for setting in session.query(PeriodEmployeeSetting).all():
+            setting.holiday_target_units = 0
+        day = session.query(ShiftType).filter_by(code="3_DAY").one()
+        for employee in employees:
+            session.add(ShiftRequest(period_id=period.id, employee_id=employee.id,
+                                     target_date=period.start_date, request_type=RequestType.SHIFT,
+                                     shift_type_id=day.id, source="UI"))
+        session.add(ShiftRequest(period_id=period.id, employee_id=third.id,
+                                 target_date=period.start_date, request_type=RequestType.OFF, source="UI"))
+        session.commit()
+        context = load_context(session, period.id)
+        issues = staffing_excess_issues(context)
+        assert len(issues) == 1
+        assert issues[0]["fixed_count"] == 2
+        assert issues[0]["required_count"] == 1
+        repairs, stats, _ = probe_repairs(context, issues, started=time.monotonic(), limit=20)
+        assert repairs
+        assert all(len(option["changes"]) == 2 for option in repairs)
+        assert all(option["validation_errors"] == [] for option in repairs)
+        assert repairs[0]["paid_leave_adjustments"][0]["to_units"] == 2
+        assert stats["single_probes"] == 2
+        assert stats["excess_only_infeasible_probes"] == 2
+        assert context.settings[third.id].paid_leave_target_units == 0
+        assert context.requests[(third.id, period.start_date)].request_type == RequestType.OFF
+        assert not session.dirty
+        before = "\n".join(session.connection().connection.driver_connection.iterdump())
+        response = client.post(f"/api/periods/{period.id}/diagnose")
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["repair_options"]
+        assert {i["code"] for i in payload["diagnostic_issues"]} >= {
+            "FIXED_STAFFING_EXCESS",
+        }
+        after = "\n".join(session.connection().connection.driver_connection.iterdump())
+        assert before == after
+        key = employees[0].id, period.start_date
+        context.requests[key].source = "PART_DEFAULT"
+        rows = staffing_excess_issues(context)[0]["request_conflicts"]
+        assert not next(row for row in rows if row["employee_id"] == employees[0].id)["editable"]
+        employees[0].excluded_from_staffing_count = True
+        assert staffing_excess_issues(context) == []
+
+
+def test_paid_preview_never_lowers_existing_target(app, simple_period):
+    with app.app_context():
+        session = get_session()
+        context = load_context(session, simple_period)
+        employee = context.employees[0]
+        key = employee.id, context.dates[0]
+        request = ShiftRequest(employee_id=employee.id, target_date=key[1],
+                               request_type=RequestType.OFF, source="EXCEL")
+        context = replace(context, requests={key: request})
+        context.settings[employee.id].paid_leave_target_units = 4
+        trial, adjustments = changed_context(context, {key: PAID_REQUEST})
+        assert trial.requests[key].request_type == RequestType.PAID_LEAVE
+        assert trial.settings[employee.id].paid_leave_target_units == 4
+        assert adjustments == []
+        assert context.requests[key].request_type == RequestType.OFF
+
+
+def test_repair_rejected_when_independent_validation_fails(app, simple_period, monkeypatch):
+    from shift_planner.services import diagnostic_repairs
+
+    with app.app_context():
+        context = load_context(get_session(), simple_period)
+        key = context.employees[0].id, context.dates[0]
+        context = replace(context, requests={key: ShiftRequest(
+            employee_id=key[0], target_date=key[1], request_type=RequestType.OFF, source="UI",
+        )})
+        monkeypatch.setattr(diagnostic_repairs, "solve_context", lambda *_args, **_kw: SimpleNamespace(
+            status=SolverStatus.SUCCESS, assignments={}, extra_early=set(),
+        ))
+        monkeypatch.setattr(diagnostic_repairs, "validate_assignment_map", lambda *_args: (["検証エラー"], []))
+        repairs, stats, _ = probe_repairs(context, [], started=time.monotonic(), limit=20)
+        assert repairs == []
+        assert stats["single_probes"] == 1
+        repairs, stats, timed_out = probe_repairs(context, [], started=time.monotonic()-30, limit=20)
+        assert repairs == [] and timed_out
+        assert stats["single_probes"] == 0
+
+
+def test_removing_request_restores_weekday_default(app, simple_period):
+    with app.app_context():
+        context = load_context(get_session(), simple_period)
+        key = context.employees[0].id, context.dates[0]
+        default = SimpleNamespace(request_type=RequestType.OFF, shift_type_id=None)
+        request = ShiftRequest(employee_id=key[0], target_date=key[1], request_type=RequestType.PAID_LEAVE, source="UI")
+        context = replace(context, requests={key: request},
+                          part_weekly_defaults={(key[0], key[1].weekday()): default})
+        trial, _ = changed_context(context, {key: None})
+        assert trial.requests[key].source == "PART_DEFAULT"
+        assert trial.requests[key].request_type == RequestType.OFF
+        assert context.requests[key].request_type == RequestType.PAID_LEAVE

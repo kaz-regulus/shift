@@ -1882,6 +1882,52 @@ def test_request_replace_reports_automatic_weekday_ban_override(
     )
 
 
+def test_request_replace_reports_single_day_cross_floor_override(
+    app, client, simple_period: str
+) -> None:
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from shift_planner.db import get_session
+    from shift_planner.domain import RequestType
+    from shift_planner.models import Employee, ShiftType
+
+    with app.app_context():
+        session = get_session()
+        employee = session.scalar(select(Employee).where(Employee.code == "E01"))
+        shift = session.scalar(select(ShiftType).where(ShiftType.code == "4_DAY"))
+        assert employee is not None
+        assert shift is not None
+        employee.can_cross_floor_support = False
+        session.commit()
+        employee_id = employee.id
+        employee_name = employee.name
+        shift_id = shift.id
+        shift_symbol = shift.symbol
+
+    response = client.put(
+        f"/api/periods/{simple_period}/requests",
+        json=[
+            {
+                "employee_id": employee_id,
+                "target_date": date(2026, 7, 16).isoformat(),
+                "request_type": RequestType.SHIFT.value,
+                "shift_type_id": shift_id,
+            }
+        ],
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ban_overrides"] == payload["constraint_issues"]
+    assert payload["ban_overrides"][0]["code"] == "REQUEST_FLOOR_OVERRIDDEN"
+    assert payload["ban_overrides"][0]["message"] == (
+        f"{employee_name} 2026-07-16 {shift_symbol}: "
+        f"所属外の勤務「{shift_symbol}」を勤務希望によりこの日だけ許可しました。"
+    )
+
+
 def test_request_replace_saves_external_night_leaders_in_same_transaction(
     app, client, simple_period: str
 ) -> None:
@@ -2763,7 +2809,7 @@ def test_monthly_default_preserves_employee_override(client) -> None:
     assert added_setting["holiday_overridden"] is False
 
 
-def test_generation_backfills_missing_period_employee_settings(
+def test_diagnosis_previews_missing_period_employee_settings_without_saving(
     app, client
 ) -> None:
     from sqlalchemy import delete, select
@@ -2797,6 +2843,7 @@ def test_generation_backfills_missing_period_employee_settings(
 
     assert diagnosed.status_code == 200
     assert "公休・有休設定が未入力" not in str(diagnosed.get_json())
+    assert diagnosed.get_json()["adjustments_preview_only"] is True
     with app.app_context():
         setting = get_session().scalar(
             select(PeriodEmployeeSetting).where(
@@ -2804,8 +2851,7 @@ def test_generation_backfills_missing_period_employee_settings(
                 PeriodEmployeeSetting.employee_id == employee["id"],
             )
         )
-    assert setting is not None
-    assert setting.holiday_target_units == 18
+    assert setting is None
 
 
 def test_employee_batch_backfills_missing_settings_for_existing_active_employee(
@@ -2872,6 +2918,7 @@ def test_night_flags_are_employee_fields(client) -> None:
     assert employee["can_work_night"] is True
     assert employee["can_be_night_leader"] is True
     assert employee["excluded_from_staffing_count"] is False
+    assert employee["ignore_holiday_target"] is False
     assert employee["can_auto_half_day"] is True
 
     update_payload = {
@@ -2899,6 +2946,7 @@ def test_night_flags_are_employee_fields(client) -> None:
             "can_auto_half_day",
             "can_cross_floor_support",
             "excluded_from_staffing_count",
+            "ignore_holiday_target",
             "default_holiday_target_units",
             "default_paid_leave_target_units",
         }
@@ -2914,6 +2962,7 @@ def test_night_flags_are_employee_fields(client) -> None:
             "can_be_night_leader": False,
             "can_auto_half_day": False,
             "excluded_from_staffing_count": True,
+            "ignore_holiday_target": True,
         },
     )
     assert disabled.status_code == 200
@@ -2922,6 +2971,7 @@ def test_night_flags_are_employee_fields(client) -> None:
     assert disabled_payload["can_be_night_leader"] is False
     assert disabled_payload["can_auto_half_day"] is False
     assert disabled_payload["excluded_from_staffing_count"] is True
+    assert disabled_payload["ignore_holiday_target"] is True
 
 
 def test_extra_early_max_zero_is_normalized_to_one(app) -> None:

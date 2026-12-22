@@ -15,6 +15,13 @@ from shift_planner.models import (
     ShiftRequest,
     ShiftType,
 )
+from shift_planner.services.half_day_policy import (
+    AUTO_HALF_HOLIDAY_CODES,
+    MAX_HALF_HOLIDAY_ASSIGNMENTS,
+    auto_half_holiday_limit,
+    can_auto_half_holiday,
+)
+from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.period_settings import ensure_period_employee_settings
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
@@ -35,15 +42,6 @@ from shift_planner.services.scheduling_context import (
 )
 
 
-AUTO_HALF_HOLIDAY_CODES = {
-    "EARLY_REST",
-    "REST_EARLY",
-    "SHIFT_EARLY_REST",
-    "SHIFT_REST_EARLY",
-}
-MAX_HALF_HOLIDAY_ASSIGNMENTS = 2
-
-
 def _request_constraint_issue(
     employee: Employee,
     target_date: date,
@@ -54,11 +52,12 @@ def _request_constraint_issue(
     code: str,
     overridden: bool = False,
 ) -> dict[str, Any]:
-    suffix = (
-        "を勤務希望により一時解除しました。"
-        if overridden
-        else "と競合しているため配置できません。"
-    )
+    if overridden and reason.code == "FLOOR_NOT_ALLOWED":
+        suffix = "を勤務希望によりこの日だけ許可しました。"
+    elif overridden:
+        suffix = "を勤務希望により一時解除しました。"
+    else:
+        suffix = "と競合しているため配置できません。"
     return {
         "code": code,
         "severity": severity,
@@ -104,6 +103,29 @@ def requested_shift_constraint_issues(
                         overridden=True,
                     )
                 )
+            floor_reasons = shift_restriction_reasons(
+                context,
+                employee,
+                target_date,
+                shift,
+                phase=5,
+                request_mode=True,
+                ignore_employee_bans=True,
+            )
+            for reason in floor_reasons:
+                if reason.code != "FLOOR_NOT_ALLOWED":
+                    continue
+                ban_overrides.append(
+                    _request_constraint_issue(
+                        employee,
+                        target_date,
+                        shift,
+                        reason,
+                        severity="WARNING",
+                        code="REQUEST_FLOOR_OVERRIDDEN",
+                        overridden=True,
+                    )
+                )
         for reason in shift_restriction_reasons(
             context,
             employee,
@@ -112,6 +134,7 @@ def requested_shift_constraint_issues(
             phase=5,
             request_mode=True,
             ignore_employee_bans=explicit_request,
+            ignore_floor_restriction=explicit_request,
         ):
             issues.append(
                 _request_constraint_issue(
@@ -124,6 +147,233 @@ def requested_shift_constraint_issues(
                 )
             )
     return issues, ban_overrides
+
+
+def _request_label(context: SchedulingContext, request: ShiftRequest) -> str:
+    if request.request_type == RequestType.OFF:
+        return "希望休"
+    if request.request_type == RequestType.PAID_LEAVE:
+        return "有休希望"
+    if request.request_type == RequestType.GENERIC_NIGHT:
+        return "夜勤希望"
+    if request.shift_type_id:
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if shift:
+            return f"勤務希望「{shift.symbol}」"
+    return "別の勤務希望"
+
+
+def _is_rest_request(context: SchedulingContext, request: ShiftRequest | None) -> bool:
+    if request is None:
+        return False
+    if request.request_type == RequestType.OFF:
+        return True
+    if request.request_type != RequestType.SHIFT or not request.shift_type_id:
+        return False
+    shift = context.shifts_by_id.get(request.shift_type_id)
+    return bool(shift and shift.category == ShiftCategory.REST)
+
+
+def night_request_chain_issues(context: SchedulingContext) -> list[dict[str, Any]]:
+    """Return deterministic conflicts between requests and night succession rules."""
+    issues: list[dict[str, Any]] = []
+    employees = {employee.id: employee for employee in context.employees}
+    shifts = context.shifts_by_id
+
+    for (employee_id, target_date), request in sorted(
+        context.requests.items(),
+        key=lambda item: (item[0][1], item[0][0]),
+    ):
+        if request.request_type != RequestType.SHIFT or not request.shift_type_id:
+            continue
+        employee = employees.get(employee_id)
+        shift = shifts.get(request.shift_type_id)
+        if not employee or not shift:
+            continue
+
+        if shift.category == ShiftCategory.NIGHT:
+            if shift.is_night_leader and target_date in context.external_leaders:
+                issues.append(
+                    {
+                        "code": "EXTERNAL_NIGHT_LEADER_REQUEST_CONFLICT",
+                        "severity": "ERROR",
+                        "employee_id": employee.id,
+                        "employee_name": employee.name,
+                        "target_date": target_date.isoformat(),
+                        "shift_type_id": shift.id,
+                        "shift_symbol": shift.symbol,
+                        "restriction_type": "外部夜勤リーダー",
+                        "reason": "同じ日に外部夜勤リーダーが登録されています",
+                        "message": (
+                            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                            "同じ日に外部夜勤リーダーが登録されているため、"
+                            "内部職員の夜勤リーダーを配置できません。"
+                        ),
+                        "suggestion": (
+                            "外部夜勤リーダー名を削除するか、内部職員のヤ希望を変更してください。"
+                        ),
+                    }
+                )
+
+            day1 = target_date + timedelta(days=1)
+            day1_request = context.requests.get((employee.id, day1))
+            if day1 in context.dates and day1_request is not None and not (
+                day1_request.request_type == RequestType.SHIFT
+                and day1_request.shift_type_id == shift.successor_day1_id
+            ):
+                successor = shifts.get(shift.successor_day1_id or "")
+                successor_label = successor.symbol if successor else "明け"
+                issues.append(
+                    {
+                        "code": "NIGHT_DAY1_REQUEST_CONFLICT",
+                        "severity": "ERROR",
+                        "employee_id": employee.id,
+                        "employee_name": employee.name,
+                        "target_date": target_date.isoformat(),
+                        "conflict_date": day1.isoformat(),
+                        "shift_type_id": shift.id,
+                        "shift_symbol": shift.symbol,
+                        "restriction_type": "夜勤後の明け",
+                        "reason": (
+                            f"翌日の{day1.isoformat()}は{successor_label}が必須ですが、"
+                            f"{_request_label(context, day1_request)}が入力されています"
+                        ),
+                        "message": (
+                            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                            f"翌日の{day1.isoformat()}は{successor_label}が必要ですが、"
+                            f"{_request_label(context, day1_request)}と競合しています。"
+                        ),
+                        "suggestion": (
+                            f"{day1.isoformat()}を{successor_label}に変更するか、"
+                            f"{target_date.isoformat()}の{shift.symbol}希望を変更してください。"
+                        ),
+                    }
+                )
+
+            day2 = target_date + timedelta(days=2)
+            day2_request = context.requests.get((employee.id, day2))
+            day2_requested_shift = (
+                shifts.get(day2_request.shift_type_id)
+                if day2_request and day2_request.shift_type_id
+                else None
+            )
+            day2_is_allowed_work = bool(
+                day2_request
+                and day2_request.request_type == RequestType.SHIFT
+                and employee.can_after_night_work
+                and day2_requested_shift
+                and day2_requested_shift.category
+                in {ShiftCategory.EARLY, ShiftCategory.DAY, ShiftCategory.LATE}
+            )
+            if (
+                day2 in context.dates
+                and day2_request is not None
+                and not _is_rest_request(context, day2_request)
+                and day2_request.request_type != RequestType.PAID_LEAVE
+                and not (
+                    day2_requested_shift
+                    and day2_requested_shift.category == ShiftCategory.PAID_LEAVE
+                )
+                and not day2_is_allowed_work
+            ):
+                issues.append(
+                    {
+                        "code": "NIGHT_DAY2_REQUEST_CONFLICT",
+                        "severity": "ERROR",
+                        "employee_id": employee.id,
+                        "employee_name": employee.name,
+                        "target_date": target_date.isoformat(),
+                        "conflict_date": day2.isoformat(),
+                        "shift_type_id": shift.id,
+                        "shift_symbol": shift.symbol,
+                        "restriction_type": "夜勤明け翌日の休み",
+                        "reason": (
+                            f"夜勤2日後の{day2.isoformat()}は休または有休が必要ですが、"
+                            f"{_request_label(context, day2_request)}が入力されています"
+                        ),
+                        "message": (
+                            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                            f"夜勤2日後の{day2.isoformat()}は休または有休が必要ですが、"
+                            f"{_request_label(context, day2_request)}と競合しています。"
+                        ),
+                        "suggestion": (
+                            f"{day2.isoformat()}を休または有休に変更するか、"
+                            f"{target_date.isoformat()}の{shift.symbol}希望を変更してください。"
+                        ),
+                    }
+                )
+
+            if day2_is_allowed_work:
+                day3 = target_date + timedelta(days=3)
+                day3_request = context.requests.get((employee.id, day3))
+                if (
+                    day3 in context.dates
+                    and day3_request is not None
+                    and not _is_rest_request(context, day3_request)
+                ):
+                    issues.append(
+                        {
+                            "code": "AFTER_NIGHT_WORK_DAY3_REQUEST_CONFLICT",
+                            "severity": "ERROR",
+                            "employee_id": employee.id,
+                            "employee_name": employee.name,
+                            "target_date": target_date.isoformat(),
+                            "conflict_date": day3.isoformat(),
+                            "shift_type_id": shift.id,
+                            "shift_symbol": shift.symbol,
+                            "restriction_type": "明け翌日出勤後の休み",
+                            "reason": (
+                                f"夜勤2日後に出勤する場合は{day3.isoformat()}が休必須ですが、"
+                                f"{_request_label(context, day3_request)}が入力されています"
+                            ),
+                            "message": (
+                                f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                                f"夜勤2日後に出勤するため{day3.isoformat()}は休が必要ですが、"
+                                f"{_request_label(context, day3_request)}と競合しています。"
+                            ),
+                            "suggestion": f"{day3.isoformat()}を休に変更してください。",
+                        }
+                    )
+
+        if shift.category == ShiftCategory.POST_NIGHT:
+            previous_date = target_date - timedelta(days=1)
+            matching_nights = [
+                candidate
+                for candidate in context.shifts
+                if candidate.category == ShiftCategory.NIGHT
+                and candidate.successor_day1_id == shift.id
+            ]
+            if (
+                previous_date in context.external_leaders
+                and matching_nights
+                and all(candidate.is_night_leader for candidate in matching_nights)
+            ):
+                issues.append(
+                    {
+                        "code": "EXTERNAL_NIGHT_LEADER_POST_REQUEST_CONFLICT",
+                        "severity": "ERROR",
+                        "employee_id": employee.id,
+                        "employee_name": employee.name,
+                        "target_date": target_date.isoformat(),
+                        "conflict_date": previous_date.isoformat(),
+                        "shift_type_id": shift.id,
+                        "shift_symbol": shift.symbol,
+                        "restriction_type": "外部夜勤リーダー",
+                        "reason": (
+                            f"前日の{previous_date.isoformat()}は外部夜勤リーダーが登録済みです"
+                        ),
+                        "message": (
+                            f"{employee.name} {target_date.isoformat()} {shift.symbol}: "
+                            f"前日の{previous_date.isoformat()}は外部夜勤リーダーが登録されており、"
+                            "本人のヤを配置できないため成立しません。"
+                        ),
+                        "suggestion": (
+                            "外部夜勤リーダー名を削除して本人のヤを配置するか、ア希望を変更してください。"
+                        ),
+                    }
+                )
+
+    return issues
 
 
 def fixed_sequence_constraint_issues(context: SchedulingContext) -> list[dict[str, Any]]:
@@ -244,7 +494,7 @@ def half_holiday_request_details(context: SchedulingContext) -> dict[str, list[d
 
 
 def auto_half_holiday_candidates(context: SchedulingContext, employee: Employee) -> list[dict[str, Any]]:
-    if not employee.can_auto_half_day:
+    if not auto_half_holiday_limit(context, employee):
         return []
     candidates: list[dict[str, Any]] = []
     for target_date in context.dates:
@@ -346,6 +596,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
     warnings: list[dict[str, Any]] = []
     request_issues, ban_overrides = requested_shift_constraint_issues(context)
     issues.extend(request_issues)
+    issues.extend(night_request_chain_issues(context))
     issues.extend(fixed_sequence_constraint_issues(context))
     warnings.extend(ban_overrides)
     fixed_holidays = fixed_holiday_units_by_employee(context)
@@ -396,7 +647,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 }
             )
         if (
-            employee.employment_type != EmploymentType.PART_TIME
+            enforces_holiday_target(employee)
             and fixed_units > setting.holiday_target_units
         ):
             issues.append(
@@ -418,7 +669,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
             )
 
     for employee in context.employees:
-        if employee.employment_type == EmploymentType.PART_TIME:
+        if not enforces_holiday_target(employee):
             continue
         setting = context.settings[employee.id]
         fixed_units = fixed_holidays.get(employee.id, 0)
@@ -453,7 +704,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 }
             )
             continue
-        if not employee.can_auto_half_day:
+        if not can_auto_half_holiday(context, employee):
             issues.append(
                 {
                     "code": "HALF_HOLIDAY_AUTO_DISABLED",
@@ -476,11 +727,17 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 }
             )
             continue
+        if not employee.can_auto_half_day and not auto_half_holiday_limit(context, employee):
+            # Existing fixed half days already balance this period's holiday units.
+            continue
         candidates = auto_half_holiday_candidates(context, employee)
         if candidates:
             warnings.append(
                 {
-                    "code": "HALF_HOLIDAY_AUTO_REST_AVAILABLE",
+                    "code": (
+                        "HALF_HOLIDAY_AUTO_REST_AVAILABLE"
+                        if employee.can_auto_half_day else "HALF_HOLIDAY_PERIOD_OVERRIDE"
+                    ),
                     "severity": "WARNING",
                     "employee_id": employee.id,
                     "employee_name": employee.name,
@@ -492,7 +749,12 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                     "auto_half_holiday_candidates": candidates,
                     "message": (
                         f"{employee.name}の半日公休希望が{len(half_holidays[employee.id])}件あり、"
-                        "生成時に未希望セルへ 早/休 または 休/早 を最小数自動配置します。"
+                        + (
+                            "" if employee.can_auto_half_day else
+                            f"{context.period.start_date.isoformat()}〜{context.period.end_date.isoformat()}"
+                            "の期間だけ補完半日の自動配置を許可します。"
+                        )
+                        + "生成時に未希望セルへ 早/休 または 休/早 を最小数自動配置します。"
                     ),
                     "suggestion": "自動生成で半日公休を最小限追加します。",
                 }
@@ -511,8 +773,9 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 "half_holiday_requests": half_holidays[employee.id],
                 "message": (
                     f"{employee.name}の半日公休希望が{len(half_holidays[employee.id])}件あり、"
-                    f"公休{_days(setting.holiday_target_units)}日と一致できません。"
-                    "同月内にもう1件 早/休 または 休/早 を追加してください。"
+                    f"公休{_days(setting.holiday_target_units)}日に合わせる補完半日を"
+                    "配置できる未希望セルがありません。"
+                    "希望日: " + "、".join(item["target_date"] for item in half_holidays[employee.id])
                 ),
                 "suggestion": "同じ職員に半日公休系希望をもう1件追加してください。",
             }
@@ -627,6 +890,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                     phase=5,
                     request_mode=explicit_shift,
                     ignore_employee_bans=explicit_request,
+                    ignore_floor_restriction=explicit_request,
                 ):
                     can_work_group = True
                     break
@@ -846,7 +1110,7 @@ def adjust_period_holiday_targets_to_fixed_requests(
     adjustments: list[dict[str, Any]] = []
     for setting in settings:
         employee = employees.get(setting.employee_id)
-        if employee and employee.employment_type == EmploymentType.PART_TIME:
+        if employee and not enforces_holiday_target(employee):
             continue
         fixed_units = fixed_holidays.get(setting.employee_id, 0)
         if fixed_units <= setting.holiday_target_units:

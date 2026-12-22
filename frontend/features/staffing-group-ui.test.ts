@@ -126,6 +126,42 @@ describe("staffing group add-style UI", () => {
     expect(expanded.map((item) => item.weekday).sort()).toEqual([0, 3]);
   });
 
+  it("keeps an edited group name containing a weekday across rerender", () => {
+    document.body.innerHTML = staffingTemplate;
+    const rules: StaffingGroupRule[] = [
+      {
+        id: "mon",
+        name: "変更前グループ",
+        member_shift_type_ids: [],
+        scope: "WEEKDAY",
+        weekday: 0,
+        target_date: null,
+        min_count: 1,
+        active: true
+      }
+    ];
+    const feature = new StaffingFeature({
+      groupRules: () => rules,
+      shifts: () => [],
+      onGroupRulesSaved: vi.fn()
+    });
+    feature.initialize();
+
+    const nameInput = document.querySelector<HTMLInputElement>("[data-group-field='name']");
+    expect(nameInput).not.toBeNull();
+    nameInput!.value = "火曜 特別グループ";
+    nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const activeSelect = document.querySelector<HTMLSelectElement>("[data-group-field='active']");
+    expect(activeSelect).not.toBeNull();
+    activeSelect!.value = "false";
+    activeSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+
+    expect(
+      document.querySelector<HTMLInputElement>("[data-group-field='name']")?.value
+    ).toBe("火曜 特別グループ");
+  });
+
   it("does not throw when staffing group DOM is absent", () => {
     document.body.innerHTML = "";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);

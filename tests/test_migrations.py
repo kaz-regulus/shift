@@ -26,4 +26,4 @@ def test_existing_database_adds_missing_employee_employment_dates(app) -> None:
             version = connection.execute(
                 sa.text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0017_employee_employment_dates"
+        assert version == "0018_employee_ignore_holiday_target"
