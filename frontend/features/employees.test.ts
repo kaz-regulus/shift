@@ -15,7 +15,7 @@ const dialogsTemplate = readFileSync(
 );
 const employeesFeature = readFileSync(join(root, "frontend", "features", "employees.ts"), "utf8");
 const appSource = readFileSync(join(root, "frontend", "app.ts"), "utf8");
-const appCss = readFileSync(join(root, "frontend", "app.css"), "utf8");
+const appCss = readFileSync(join(root, "frontend", "app.css"), "utf8").replace(/\r\n/g, "\n");
 
 function employee(id: string, order: number, name = id): Employee {
   return {
