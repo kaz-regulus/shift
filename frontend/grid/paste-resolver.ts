@@ -190,7 +190,7 @@ async function chooseAmbiguous(cells: AmbiguousCell[]): Promise<Map<string, Shif
     cancel.addEventListener("click", abort);
     dialog.addEventListener("cancel", onCancel);
     dialog.showModal();
-    list.querySelector<HTMLSelectElement>("select")?.focus();
+    byId("paste-resolution-cancel").focus();
   });
 }
 

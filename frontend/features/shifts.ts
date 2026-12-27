@@ -98,9 +98,11 @@ export function reorderShiftsForVisibleDrop(
 
 export class ShiftFeature {
   private options: ShiftFeatureOptions;
+  private saving = false;
   private store: DraftStore<ShiftType[]> | null = null;
   private unsubscribe: (() => void) | null = null;
   private currentId: string | null = null;
+  private listEditing = false;
   private sorting = false;
   private draggingShiftId: string | null = null;
   private dragOverShiftId: string | null = null;
@@ -173,6 +175,21 @@ export class ShiftFeature {
       .sort(shiftOrderCompare);
   }
 
+  private displayCells(shift: ShiftType): string {
+    return `
+          <td class="font-medium text-slate-950" title="${escapeHtml(shiftTitle(shift))}">${escapeHtml(shift.symbol)}</td>
+          <td>${escapeHtml(labelFor(categories, shift.category))}</td>
+          <td>${escapeHtml(labelFor(floors, shift.floor))}</td>
+          <td>${flagLabel(shift.counts_as_work_day)}</td>
+          <td>${flagLabel(shift.counts_toward_staffing)}</td>
+          <td>${flagLabel(shift.requires_one_staffing)}</td>
+          <td>${flagLabel(shift.allow_without_staffing_rule)}</td>
+          <td>${flagLabel(shift.request_only)}</td>
+          <td>${flagLabel(shift.part_time_only)}</td>
+          <td>${activeLabel(shift.active)}</td>
+    `;
+  }
+
   private render(items: ShiftType[]): void {
     byId("shift-table-body").innerHTML = this.filtered(items)
       .map((shift) => {
@@ -196,16 +213,18 @@ export class ShiftFeature {
           shift.id === this.currentId ? "true" : "false"
         }">
           <td><div class="employee-sort-cell">${sortHandle}</div></td>
-          <td class="font-medium text-slate-950" title="${escapeHtml(shiftTitle(shift))}">${escapeHtml(shift.symbol)}</td>
-          <td>${escapeHtml(labelFor(categories, shift.category))}</td>
-          <td>${escapeHtml(labelFor(floors, shift.floor))}</td>
-          <td>${flagLabel(shift.counts_as_work_day)}</td>
-          <td>${flagLabel(shift.counts_toward_staffing)}</td>
-          <td>${flagLabel(shift.requires_one_staffing)}</td>
-          <td>${flagLabel(shift.allow_without_staffing_rule)}</td>
-          <td>${flagLabel(shift.request_only)}</td>
-          <td>${flagLabel(shift.part_time_only)}</td>
-          <td>${activeLabel(shift.active)}</td>
+          ${this.listEditing ? `
+          <td><input data-shift-field="symbol" aria-label="記号" value="${escapeHtml(shift.symbol)}" title="${escapeHtml(shiftTitle(shift))}"></td>
+          <td><select data-shift-field="category" aria-label="分類">${optionList(categories, shift.category)}</select></td>
+          <td><select data-shift-field="floor" aria-label="所属">${optionList(floors, shift.floor)}</select></td>
+          <td><input type="checkbox" data-shift-field="counts_as_work_day" aria-label="勤務日" ${shift.counts_as_work_day ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="counts_toward_staffing" aria-label="必要人数" ${shift.counts_toward_staffing ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="requires_one_staffing" aria-label="1名必須" ${shift.requires_one_staffing ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="allow_without_staffing_rule" aria-label="自動配置" ${shift.allow_without_staffing_rule ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="request_only" aria-label="希望のみ" ${shift.request_only ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="part_time_only" aria-label="パートのみ" ${shift.part_time_only ? "checked" : ""}></td>
+          <td><input type="checkbox" data-shift-field="active" aria-label="使用中" ${shift.active ? "checked" : ""}></td>
+          ` : this.displayCells(shift)}
         </tr>`;
       })
       .join("");
@@ -224,6 +243,14 @@ export class ShiftFeature {
           this.selectShift(id);
         });
         row.addEventListener("focusin", () => this.selectShift(id, false));
+        row.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-shift-field]").forEach((control) => {
+          control.addEventListener(control.type === "text" ? "input" : "change", () => {
+            const value = control instanceof HTMLInputElement && control.type === "checkbox"
+              ? control.checked : control.value;
+            this.update(id, { [control.dataset.shiftField!]: value }, false);
+            this.selectShift(id, false);
+          });
+        });
         if (this.sorting) this.bindDragRow(row, id);
       });
   }
@@ -256,6 +283,24 @@ export class ShiftFeature {
       if (shift) Object.assign(shift, patch);
     }, render);
     if (!render) byId("shift-dirty").textContent = `未保存 ${this.changedCount()}`;
+    if (id !== this.currentId) return;
+    if (!this.listEditing) {
+      const row = byId("shift-table-body").querySelector(".is-current");
+      const shift = this.store?.value.find((item) => item.id === id);
+      if (row && shift) {
+        row.querySelectorAll("td:not(:first-child)").forEach((cell) => cell.remove());
+        row.insertAdjacentHTML("beforeend", this.displayCells(shift));
+      }
+      return;
+    }
+    byId("shift-table-body").querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+      ".is-current [data-shift-field]"
+    ).forEach((control) => {
+      const value = patch[control.dataset.shiftField as keyof ShiftType];
+      if (value === undefined) return;
+      if (control instanceof HTMLInputElement && control.type === "checkbox") control.checked = Boolean(value);
+      else if (control.value !== String(value)) control.value = String(value);
+    });
   }
 
   private bindDragRow(row: HTMLTableRowElement, id: string): void {
@@ -521,6 +566,13 @@ export class ShiftFeature {
     });
     byId("shift-reset").addEventListener("click", () => this.store?.reset());
     byId("shift-save").addEventListener("click", () => void this.save());
+    byId("shift-edit-toggle").addEventListener("click", (event) => {
+      this.listEditing = !this.listEditing;
+      const button = event.currentTarget as HTMLButtonElement;
+      button.setAttribute("aria-pressed", String(this.listEditing));
+      button.textContent = this.listEditing ? "一覧編集を終了" : "一覧編集";
+      this.render(this.store?.value || []);
+    });
     byId("shift-sort-toggle").addEventListener("click", (event) => {
       this.sorting = !this.sorting;
       this.clearDragState(false);
@@ -530,6 +582,7 @@ export class ShiftFeature {
       this.render(this.store?.value || []);
     });
     document.addEventListener("keydown", (event) => {
+      if (this.saving) return;
       if (byId<HTMLElement>("shift-table-body").closest("[data-panel]")?.hasAttribute("hidden")) {
         return;
       }
@@ -558,14 +611,23 @@ export class ShiftFeature {
     });
   }
 
-  private async save(): Promise<void> {
-    if (!this.store) return;
+  public async savePending(): Promise<boolean> {
+    return await this.save();
+  }
+
+  private async save(): Promise<boolean> {
+    if (!this.store || this.saving) return false;
     setInlineError("shift-error", "");
     const items = this.store.value.map((item) => ({
       ...item,
       id: item.id.startsWith("new:") ? null : item.id,
       client_id: item.id.startsWith("new:") ? item.id : undefined
     }));
+    const panel = byId("shift-table-body").closest<HTMLElement>("[data-panel]");
+    if (!panel) return false;
+    const wasInert = Boolean(panel.inert);
+    this.saving = true;
+    panel.inert = true;
     try {
       const previousId = this.currentId;
       const result = await api<{
@@ -586,11 +648,16 @@ export class ShiftFeature {
       }
       this.resetStore(result.items);
       showMessage("勤務区分をまとめて保存しました。");
+      return true;
     } catch (error) {
       setInlineError(
         "shift-error",
         error instanceof ApiRequestError ? error.message : "勤務区分を保存できませんでした。"
       );
+      return false;
+    } finally {
+      panel.inert = wasInert;
+      this.saving = false;
     }
   }
 }

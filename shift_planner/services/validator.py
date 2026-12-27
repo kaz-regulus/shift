@@ -598,10 +598,26 @@ def validate_version(version_id: str) -> list[str]:
     )
     if not version:
         return ["シフト版が見つかりません"]
+    return review_version(version)[0]
+
+
+def review_version(version: ScheduleVersion) -> tuple[list[str], list[dict[str, str]] | None]:
+    from shift_planner.services.conditions import compare_conditions
+
     try:
-        context = load_context(session, version.period_id)
+        context = load_context(get_session(), version.period_id)
     except SchedulingInputError as error:
-        return error.messages
+        return error.messages, compare_conditions(version.condition_snapshot, error.condition_snapshot)
+    changes = compare_conditions(version.condition_snapshot, context.condition_snapshot)
+    employees = {item.id for item in context.employees}
+    shifts = context.shifts_by_id
+    invalid = [
+        f"{item.target_date} {item.symbol_snapshot}: 現在の対象職員または勤務区分に含まれません"
+        for item in version.assignments
+        if item.employee_id not in employees or item.shift_type_id not in shifts
+    ]
+    if invalid:
+        return invalid, changes
     assignments = {
         (item.employee_id, item.target_date): item.shift_type_id
         for item in version.assignments
@@ -616,4 +632,4 @@ def validate_version(version_id: str) -> list[str]:
         if item.is_extra_early
     }
     errors, _ = validate_assignment_map(context, assignments, extras, assignment_sources)
-    return errors
+    return errors, changes

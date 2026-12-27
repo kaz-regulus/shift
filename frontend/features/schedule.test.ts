@@ -512,7 +512,7 @@ describe("request highlights", () => {
     });
   });
 
-  it("does not auto-select an old version after request save", () => {
+  it("keeps the selected version for review after request save", () => {
     const source = readFileSync("frontend/features/schedule.ts", "utf8");
 
     expect(source).toContain(
@@ -520,7 +520,7 @@ describe("request highlights", () => {
     );
     expect(source).toContain("holiday_adjustment_message?: string;");
     expect(source).toContain("paid_leave_adjustment_message?: string;");
-    expect(source).toContain("await this.loadPeriod(this.period.id, false, null);");
+    expect(source).toContain("await this.loadPeriod(this.period.id, false, this.version?.id ?? null);");
     expect(source).toContain("preferredId === null");
   });
 

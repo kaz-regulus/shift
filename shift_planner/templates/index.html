@@ -21,8 +21,11 @@
           <h1 class="truncate text-base font-semibold">シフト生成アプリ</h1>
         </div>
         <div class="ml-auto flex items-center gap-3">
-          <span id="global-dirty-count" class="status-chip" aria-live="polite">未保存 0</span>
-          <span id="connection-status" class="status-chip" role="status">接続確認中</span>
+          <button type="button" id="open-sharing" class="sharing-chips" aria-label="保存状態を確認し、保存・同期を開く">
+            <span id="global-dirty-count" class="status-chip" aria-live="polite">このPC：確認中</span>
+            <span id="nas-chip" class="status-chip" aria-live="polite">NAS：確認中</span>
+          </button>
+          <span id="connection-status" class="sr-only" role="status">接続確認中</span>
         </div>
       </header>
 
@@ -40,6 +43,10 @@
       </aside>
 
       <main id="main-content" tabindex="-1" class="app-main">
+        <div id="nas-warning" class="nas-warning" hidden>
+          <span role="status" id="nas-warning-text"></span>
+          <button type="button" class="underline font-semibold" id="nas-review">詳細を確認</button>
+        </div>
         <div id="global-message" class="mb-3 hidden rounded-md border px-4 py-3 text-sm" aria-live="polite"></div>
         {% include "partials/dashboard.html" %}
         {% include "partials/schedule.html" %}

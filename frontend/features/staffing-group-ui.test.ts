@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as requests from "../core/api";
 import { dirtyDraftLabels, unregisterDirtyProvider, unregisterDraft } from "../core/draft";
 import type { ShiftType, StaffingGroupRule } from "../core/types";
 import {
@@ -33,7 +34,9 @@ describe("staffing group add-style UI", () => {
     expect(staffingTemplate).toContain('id="staffing-group-add-shift-list"');
     expect(staffingTemplate).toContain('id="staffing-group-add-weekday-list"');
     expect(staffingTemplate).toContain("勤務グループを追加");
-    expect(staffingTemplate).toContain("flex items-start gap-3 overflow-x-auto");
+    expect(staffingTemplate.indexOf('id="staffing-group-add-name"')).toBeGreaterThan(
+      staffingTemplate.indexOf('id="staffing-group-table-body"')
+    );
     expect(staffingTemplate).not.toContain("lg:grid-cols-5");
     expect(staffingTemplate).not.toContain("lg:grid-cols-2");
     expect(staffingTemplate).not.toContain("mt-3 space-y-3");
@@ -126,6 +129,54 @@ describe("staffing group add-style UI", () => {
     expect(expanded.map((item) => item.weekday).sort()).toEqual([0, 3]);
   });
 
+  it("勤務グループの二重保存を防ぎ、失敗後と成功後に操作を再開する", async () => {
+    document.body.innerHTML = staffingTemplate + '<div id="global-message"></div>';
+    const feature = new StaffingFeature({
+      groupRules: () => [],
+      shifts: () => [],
+      onGroupRulesSaved: vi.fn()
+    });
+    const api = vi.spyOn(requests, "api");
+    try {
+      feature.initialize();
+      const panel = document.querySelector<HTMLElement>('[data-panel="staffing"]')!;
+      api.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ items: [] });
+      const first = feature.savePending();
+      expect(panel.inert).toBe(true);
+      document.getElementById("staffing-group-save")!.click();
+      expect(await feature.savePending()).toBe(false);
+      expect(api).toHaveBeenCalledTimes(1);
+      expect(await first).toBe(false);
+      expect(panel.inert).toBe(false);
+      expect(await feature.savePending()).toBe(true);
+      expect(panel.inert).toBe(false);
+      expect(api).toHaveBeenCalledTimes(2);
+    } finally {
+      api.mockRestore();
+    }
+  });
+
+  it("edits an independent copy in detail and blocks duplicate weekdays", async () => {
+    document.body.innerHTML = staffingTemplate;
+    const feature = new StaffingFeature({
+      groupRules: () => [{
+        id: "mon", name: "日勤", member_shift_type_ids: ["day"], scope: "WEEKDAY",
+        weekday: 0, target_date: null, min_count: 1, active: true
+      }],
+      shifts: () => [],
+      onGroupRulesSaved: vi.fn()
+    });
+    feature.initialize();
+    document.querySelector<HTMLButtonElement>('[data-action="duplicate-group"]')!.click();
+    const count = document.querySelector<HTMLInputElement>('#staffing-group-detail [data-group-field="min_count"]')!;
+    count.value = "3";
+    count.dispatchEvent(new Event("input", { bubbles: true }));
+    const counts = document.querySelectorAll<HTMLInputElement>('tbody [data-group-field="min_count"]');
+    expect(Array.from(counts, (input) => input.value)).toEqual(["1", "3"]);
+    expect(await feature.savePending()).toBe(false);
+    expect(document.getElementById("staffing-group-error")?.textContent).toContain("同じ対象勤務");
+  });
+
   it("keeps an edited group name containing a weekday across rerender", () => {
     document.body.innerHTML = staffingTemplate;
     const rules: StaffingGroupRule[] = [
@@ -147,10 +198,14 @@ describe("staffing group add-style UI", () => {
     });
     feature.initialize();
 
+    expect(document.querySelector("aside #staffing-group-add")).not.toBeNull();
+    expect(document.querySelector("tbody [data-group-field='name'], tbody [data-group-shift-select], tbody [data-group-weekday-select]")).toBeNull();
+    expect(document.querySelector("tbody [data-group-field='active']")).not.toBeNull();
     const nameInput = document.querySelector<HTMLInputElement>("[data-group-field='name']");
     expect(nameInput).not.toBeNull();
     nameInput!.value = "火曜 特別グループ";
     nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector("tbody [data-group-name]")?.textContent).toBe("火曜 特別グループ");
 
     const activeSelect = document.querySelector<HTMLSelectElement>("[data-group-field='active']");
     expect(activeSelect).not.toBeNull();
@@ -180,7 +235,7 @@ describe("staffing group add-style UI", () => {
     }
   });
 
-  it("treats pending add-form target shifts as unsaved staffing group changes", () => {
+  it("treats pending add-form target shifts as unsaved staffing group changes", async () => {
     document.body.innerHTML = staffingTemplate;
     const shift: ShiftType = {
       id: "shift-1",
@@ -218,6 +273,8 @@ describe("staffing group add-style UI", () => {
     select.value = shift.id;
     document.getElementById("staffing-group-add-shift")?.click();
 
+    expect(await feature.savePending()).toBe(false);
+    expect(document.getElementById("staffing-group-error")?.textContent).toContain("勤務グループを追加");
     expect(dirtyDraftLabels()).toContain("勤務グループ人数");
   });
 });

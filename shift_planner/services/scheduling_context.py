@@ -41,6 +41,8 @@ from shift_planner.models import (
 
 
 class SchedulingInputError(ValueError):
+    condition_snapshot: dict[str, Any] | None = None
+
     def __init__(self, messages: list[str]):
         super().__init__("; ".join(messages))
         self.messages = messages
@@ -77,6 +79,7 @@ class SchedulingContext:
     manual_fixed_assignments: set[tuple[str, date]]
     holiday_target_overrides: dict[str, int]
     input_fingerprint: str
+    condition_snapshot: dict[str, Any] | None = None
     # Diagnostic probes can suppress only the derived ③/④ absence replacement
     # without changing the underlying requests or employee defaults.
     part_replacement_exclusions: set[tuple[str, date]] = field(default_factory=set)
@@ -768,6 +771,7 @@ def load_context(
     staffing_groups, staffing_group_errors = resolve_staffing_group_rules(
         group_rule_rows, dates, shifts
     )
+    original_groups = staffing_groups
     if staffing_group_relaxations:
         staffing_groups = [
             replace(
@@ -920,9 +924,6 @@ def load_context(
                 f"{employee_label} {target_date.isoformat()} {shift_label}: "
                 "希望勤務が使用停止または存在しない勤務区分です。勤務区分の使用状態を確認してください。"
             )
-    if errors:
-        raise SchedulingInputError(errors)
-
     resolved_fixed_assignments = fixed_assignments or {}
     resolved_manual_fixed_assignments = (
         manual_fixed_assignments
@@ -1021,6 +1022,18 @@ def load_context(
             for (employee_id, target_date), item in previous_assignments.items()
         ),
     }
+    from shift_planner.services.conditions import build_snapshot
+
+    snapshot = build_snapshot({
+        **fingerprint_payload,
+        "requests": [item.to_dict() for item in requests.values()],
+        "staffing_groups": [item.to_fingerprint() for item in original_groups],
+        "external_leaders": [(day.isoformat(),) for day in external_leaders],
+    })
+    if errors:
+        error = SchedulingInputError(errors)
+        error.condition_snapshot = snapshot
+        raise error
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -1052,4 +1065,5 @@ def load_context(
         manual_fixed_assignments=resolved_manual_fixed_assignments,
         holiday_target_overrides=holiday_target_overrides or {},
         input_fingerprint=fingerprint,
+        condition_snapshot=snapshot,
     )

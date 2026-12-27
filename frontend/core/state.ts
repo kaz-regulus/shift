@@ -81,7 +81,13 @@ export function writeUrlState(
   patch: Partial<PersistedUiState>,
   mode: "push" | "replace" = "push"
 ): void {
-  const current = { ...loadPersistedUi(), ...readUrlState(), ...patch };
+  const urlState = readUrlState();
+  const current = {
+    ...loadPersistedUi(),
+    ...(urlState.periodId ? {periodId: urlState.periodId, versionId: urlState.versionId} : {}),
+    view: urlState.view || state.view,
+    ...patch
+  };
   const params = new URLSearchParams();
   if (current.view && current.view !== "dashboard") params.set("view", current.view);
   if (current.periodId) params.set("period", current.periodId);

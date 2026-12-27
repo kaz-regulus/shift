@@ -1,0 +1,53 @@
+.employee-checks {
+  background: white; border: 1px solid #cbd5e1; border-radius: .6rem;
+  padding: .45rem .8rem; margin-bottom: .75rem; font-size: .875rem;
+}
+#employee-check-summary { flex: 1 1 20rem; line-height: 1.65; }
+#employee-check-list, #employee-check-personal { max-height: 12rem; overflow: auto; }
+.employee-issue { display: block; width: 100%; padding: .5rem; margin-top: .25rem; text-align: left; }
+button.employee-issue { text-decoration: underline; text-underline-offset: .2rem; }
+.employee-marker { font-weight: bold; min-width: 1.4rem; margin-right: .25rem; border-radius: .4rem; }
+[data-check-level="error"] { background: #fee2e2; color: #991b1b; }
+[data-check-level="warning"] { background: #ffedd5; color: #9a3412; }
+[data-check-level="notice"] { background: #fef9c3; color: #713f12; }
+[hidden] { display: none !important; }
+dialog[aria-label]:not(.dialog-panel) {
+  margin: auto; padding: 1.5rem; width: min(92vw,32rem); border-radius: .75rem;
+  box-shadow: 0 12px 42px #0f172a40;
+}
+dialog[aria-label]::backdrop { background: #0f172a80; }
+dialog[aria-label] p { white-space: pre-line; max-height: 55vh; overflow: auto; margin-bottom: 1rem; }
+dialog[aria-label] button { padding: .5rem 1rem; border: 1px solid #94a3b8; border-radius: .5rem; }
+dialog[aria-label] button:first-child { background: #1e40af; color: white; }
+.sharing-chips, .resume-card, .nas-warning {
+  display: flex; align-items: center; gap: .65rem; flex-wrap: wrap;
+}
+.status-chip {
+  border-radius: .45rem; padding: .25rem .65rem; font-size: .8rem;
+  background: #334155; color: white;
+}
+.status-chip[data-tone=ok] { background: #ccfbf1; color: #115e59; }
+.status-chip:is([data-tone=warn],[data-tone=warning]), .nas-warning {
+  background: #fef3c7; color: #78350f;
+}
+.status-chip[data-tone=error] { background: #ffe4e6; color: #881337; }
+.nas-warning {
+  position: sticky; top: 0; z-index: 35; padding: .65rem 1rem;
+  border-radius: .5rem; margin-bottom: .75rem; font-size: .875rem;
+}
+.resume-card {
+  padding: 1.5rem; justify-content: space-between; border: 1px solid #bfdbfe;
+  background: linear-gradient(110deg,#eff6ff,#fff); border-radius: .75rem;
+}
+#resume-label, #resume-version { font-size: .875rem; color: #475569; }
+#resume-period { margin-block: .35rem; font-variant-numeric: tabular-nums; }
+#recent-periods .recent-period {
+  display: block; width: 100%; text-align: left; padding: .65rem .25rem;
+  border-top: 1px solid #e2e8f0; color: #1e40af; font-size: .9rem;
+}
+#recent-periods .recent-period:hover { background: #eff6ff; }
+:focus-visible { outline: 3px solid #0284c7; outline-offset: 2px; }
+@media (max-width: 800px) {
+  .sharing-chips { gap: .125rem; flex-direction: column; }
+  .status-chip { font-size: .72rem; padding: .12rem .4rem; }
+}

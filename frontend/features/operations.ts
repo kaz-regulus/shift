@@ -1,3 +1,4 @@
+import { confirmAction } from "../core/confirm";
 import { api } from "../core/api";
 import { dirtyDraftLabels } from "../core/draft";
 import { byId, escapeHtml, setInlineError, showMessage } from "../core/dom";
@@ -25,6 +26,7 @@ type SyncStatus = {
   last_pulled_at: string | null;
   last_error: string | null;
   remote_changed: boolean;
+  local_changed: boolean | null;
   data_root: string | null;
   local_database_path: string | null;
 };
@@ -84,7 +86,9 @@ function formatSyncOperationMessage(
 
 export class OperationsFeature {
   private options: OperationsFeatureOptions;
-  private syncStatusTimer: number | null = null;
+  private started = false;
+  private busy = false;
+  private checking?: Promise<SyncStatus | null>;
 
   constructor(options: OperationsFeatureOptions) {
     this.options = options;
@@ -101,6 +105,12 @@ export class OperationsFeature {
   }
 
   async initialize(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    let working = false;
+    const begin = () => { working = true; };
+    const events = ["pointerdown", "keydown", "input", "click"];
+    events.forEach(event => document.addEventListener(event, begin, true));
     this.bindExcel();
     this.bindBackup();
     this.bindInitialSettings();
@@ -108,11 +118,26 @@ export class OperationsFeature {
     await this.renderBackups();
     await this.renderInitialSettingsStatus();
     await this.renderSyncSettings();
-    await this.renderSyncStatus();
-    if (this.syncStatusTimer === null) {
-      this.syncStatusTimer = window.setInterval(() => {
-        void this.renderSyncStatus();
-      }, 5000);
+    const status = await this.renderSyncStatus();
+    events.forEach(event => document.removeEventListener(event, begin, true));
+    const anchor = byId("sync-status");
+    const saved = () => {
+      if (!anchor.isConnected || this.busy) return;
+      if (this.checking) void this.checking.then(() => monitor());
+      else void this.renderSyncStatus();
+    };
+    window.addEventListener("shiftplanner:inputs-saved", saved);
+    window.addEventListener("shiftplanner:version-saved", saved);
+    const monitor = () => {
+      if (!anchor.isConnected) return;
+      if (!document.hidden && !this.busy) void this.renderSyncStatus();
+    };
+    window.setInterval(monitor, 300000);
+    window.addEventListener("focus", monitor);
+    document.addEventListener("visibilitychange", monitor);
+    if (!working && !document.hidden && !dirtyDraftLabels().length &&
+        status?.configured && status.state === "idle" && status.remote_changed && status.remote_snapshot_id) {
+      void this.transfer("pull", status);
     }
   }
 
@@ -218,17 +243,20 @@ export class OperationsFeature {
     byId<HTMLFormElement>("restore-form").addEventListener("submit", (event) => {
       event.preventDefault();
       const name = byId<HTMLInputElement>("restore-name").value;
+      const dialog = byId<HTMLDialogElement>("restore-dialog");
+      dialog.inert = document.body.inert = true;
       void api("/api/restore", {
         method: "POST",
         body: JSON.stringify({ name })
       })
         .then(() => window.location.reload())
-        .catch((error) =>
+        .catch((error) => {
+          dialog.inert = document.body.inert = false;
           setInlineError(
             "restore-error",
             error instanceof Error ? error.message : "復元できませんでした。"
-          )
-        );
+          );
+        });
     });
   }
 
@@ -261,15 +289,16 @@ export class OperationsFeature {
   private bindInitialSettings(): void {
     const restoreButton = document.getElementById("restore-initial-settings");
     if (!restoreButton) return;
-    restoreButton.addEventListener("click", () => {
+    restoreButton.addEventListener("click", async () => {
       if (
-        !window.confirm(
-          "職員・勤務区分・必須人数・希望・生成版を全置換します。削除前バックアップ作成後に実行します。続行しますか？"
+        !await confirmAction(
+          "職員・勤務区分・必須人数・希望・生成版を全置換します。削除前バックアップ作成後に実行します。続行しますか？", "初期設定へ復元"
         )
       ) {
         return;
       }
       setInlineError("initial-settings-error", "");
+      document.body.inert = true;
       void api<{ backup_name?: string }>("/api/settings/restore-initial", {
         method: "POST"
       })
@@ -286,7 +315,7 @@ export class OperationsFeature {
             "initial-settings-error",
             error instanceof Error ? error.message : "初期設定へ復元できませんでした。"
           )
-        );
+        ).finally(() => { document.body.inert = false; });
     });
   }
 
@@ -350,71 +379,61 @@ export class OperationsFeature {
         });
     });
 
-    byId("sync-pull").addEventListener("click", () => {
-      const button = byId<HTMLButtonElement>("sync-pull");
-      button.disabled = true;
-      button.textContent = "取得中...";
-      void api<SyncOperationResult>("/api/sync/pull", { method: "POST" })
-        .then((result) => {
-          showMessage(formatSyncOperationMessage(result, "NAS版を取得しました。"));
-          reloadAfterSyncPull();
-        })
-        .catch((error) => {
-          showMessage(error instanceof Error ? error.message : "NASから読み込めませんでした。", "error");
-          void this.renderSyncStatus();
-        })
-        .finally(() => {
-          button.disabled = false;
-          button.textContent = "NASから読込";
-        });
-    });
-
-    byId("sync-push").addEventListener("click", () => {
-      const unsavedLabels = dirtyDraftLabels();
-      if (unsavedLabels.length > 0) {
-        showMessage(formatUnsavedSyncMessage(unsavedLabels), "error");
-        return;
-      }
-      const button = byId<HTMLButtonElement>("sync-push");
-      button.disabled = true;
-      button.textContent = "保存中...";
-      const push = (force: boolean) =>
-        api<SyncOperationResult>("/api/sync/push", {
-          method: "POST",
-          body: JSON.stringify({ force })
-        });
-      void push(false)
-        .catch((error) => {
-          const maybeRemoteChanged =
-            typeof error === "object" &&
-            error !== null &&
-            "payload" in error &&
-            Boolean((error as { payload?: { remote_changed?: boolean } }).payload?.remote_changed);
-          if (
-            maybeRemoteChanged &&
-            window.confirm("NAS版が前回読込後に更新されています。上書きしますか？")
-          ) {
-            return push(true);
-          }
-          if (maybeRemoteChanged) {
-            throw new Error("NASへ保存していません。");
-          }
-          throw error;
-        })
-        .then(async (result) => {
-          showMessage(formatSyncOperationMessage(result, "NASへ保存しました。"));
-          await this.renderSyncStatus();
-        })
-        .catch((error) =>
-          showMessage(error instanceof Error ? error.message : "NASへ保存できませんでした。", "error")
-        )
-        .finally(() => {
-          button.disabled = false;
-          button.textContent = "NASへ保存";
-          void this.renderSyncStatus();
-        });
-    });
+    for (const action of ["push", "pull"] as const) {
+      byId("sync-" + action).addEventListener("click", () => void this.transfer(action));
+    }
   }
+
+  private async transfer(action: "push" | "pull", startup?: SyncStatus): Promise<void> {
+    if (this.busy) return;
+    const pull = action === "pull";
+    const blocked = () => {
+      const labels = dirtyDraftLabels();
+      if (!labels.length) return false;
+      showMessage(pull ? "未保存の変更があります: " + labels.join("、") + "。保存後に読み込んでください。"
+        : formatUnsavedSyncMessage(labels), "error");
+      return true;
+    };
+    if (blocked()) return;
+    this.busy = true;
+    const buttons = ["sync-push", "sync-pull", "sync-save-path"].map(id => byId<HTMLButtonElement>(id));
+    buttons.forEach(button => button.disabled = true);
+    let submitted = false;
+    try {
+      const status = startup ?? await this.renderSyncStatus();
+      if (!status || !status.configured || status.state !== "idle" ||
+          status.remote_snapshot_id === undefined || (pull && !status.remote_snapshot_id)) {
+        throw new Error("NASの設定と共有データを確認してください。");
+      }
+      if (blocked()) return;
+      if (pull) {
+        const warning = status.local_changed === false ? "" : "PCだけに保存した変更が失われる可能性があります。";
+        if (!await confirmAction((status.remote_changed ? "NAS版が更新されています。" : "") +
+          "NAS版でこのPCのデータを上書きします。" + warning, "NASから読込")) return;
+      } else if (status.remote_changed &&
+          !await confirmAction("NAS版が変更されています。このPCのデータで上書きしますか？", "NASへ上書き保存")) return;
+      if (blocked()) return;
+      submitted = true;
+      if (pull) document.body.inert = true;
+      const result = await api<SyncOperationResult>("/api/sync/" + action, {
+        method: "POST",
+        body: JSON.stringify({
+          expected_remote_snapshot_id: status.remote_snapshot_id,
+          ...(!pull && { force: status.remote_changed })
+        })
+      });
+      showMessage(formatSyncOperationMessage(result, pull ? "NAS版を取得しました。" : "NASへ保存しました。"));
+      if (pull) reloadAfterSyncPull();
+    } catch (error) {
+      if (pull && submitted) document.body.inert = false;
+      showMessage(error instanceof Error ? error.message : "NAS同期に失敗しました。", "error");
+    } finally {
+      buttons.forEach(button => button.disabled = false);
+      this.busy = false;
+      if (submitted) void this.renderSyncStatus();
+    }
+  }
+
   private async renderSyncSettings(): Promise<void> {
     try {
       const settings = await api<SyncSettings>("/api/sync/settings");
@@ -432,7 +451,31 @@ export class OperationsFeature {
     }
   }
 
-  private async renderSyncStatus(): Promise<void> {
+  private renderSyncStatus(): Promise<SyncStatus | null> {
+    return this.checking ??= this.fetchStatus().finally(() => { this.checking = undefined; });
+  }
+
+  private indicators(status: SyncStatus | null): void {
+    const failed = !status || status.state !== "idle" || !!status.last_error;
+    const tone = failed ? "error" : !status.configured || status.remote_changed ||
+      status.local_changed !== false ? "warn" : "ok";
+    const message = failed ? "NAS確認エラー" : !status.configured ? "NAS未設定" :
+      status.remote_changed ? (status.local_changed ? "NAS・PC双方に変更あり" : "NAS版に変更あり") :
+      status.local_changed ? "PC版に変更あり" : status.local_changed === false ? "NAS同期済み" : "NAS同期未確認";
+    const chip = document.getElementById("nas-chip");
+    if (chip) chip.dataset.tone = tone;
+    for (const id of ["nas-chip", "nas-warning-text", "dashboard-nas", "sync-checked"]) {
+      const node = document.getElementById(id);
+      if (node) node.textContent = id === "sync-checked" ? new Date().toLocaleString() : message;
+    }
+    const warning = document.getElementById("nas-warning");
+    if (warning) {
+      warning.hidden = tone === "ok" || status?.configured === false;
+      warning.classList.toggle("hidden", warning.hidden);
+    }
+  }
+
+  private async fetchStatus(): Promise<SyncStatus | null> {
     try {
       const status = await api<SyncStatus>("/api/sync/status");
       byId("sync-status").textContent = this.formatSyncStatus(status);
@@ -445,12 +488,16 @@ export class OperationsFeature {
           : "未保存";
       }
       setInlineError("sync-settings-error", status.last_error || "");
+      this.indicators(status);
+      return status;
     } catch (error) {
+      this.indicators(null);
       byId("sync-status").textContent = "確認できませんでした";
       setInlineError(
         "sync-settings-error",
         error instanceof Error ? error.message : "NAS同期状態を確認できませんでした。"
       );
+      return null;
     }
   }
 

@@ -1,7 +1,8 @@
 ﻿import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { reorderEmployeesForVisibleDrop } from "./employees";
+import { describe, expect, it, vi } from "vitest";
+import { dirtyDraftLabels, unregisterDraft } from "../core/draft";
+import { EmployeeFeature, reorderEmployeesForVisibleDrop } from "./employees";
 import type { Employee } from "../core/types";
 
 const root = process.cwd();
@@ -16,6 +17,12 @@ const dialogsTemplate = readFileSync(
 const employeesFeature = readFileSync(join(root, "frontend", "features", "employees.ts"), "utf8");
 const appSource = readFileSync(join(root, "frontend", "app.ts"), "utf8");
 const appCss = readFileSync(join(root, "frontend", "app.css"), "utf8").replace(/\r\n/g, "\n");
+
+it("職員詳細の操作不可項目とラベルを無効状態に連動して区別する", () => {
+  expect(appCss).toContain("#employee-detail label:has(:disabled)");
+  expect(appCss).toContain("#employee-detail .checkbox-row:has(input:disabled)");
+  expect(appCss).toMatch(/#employee-detail :is\(input, select, button\):disabled \{\s+@apply [^;]*bg-gray-200/);
+});
 
 function employee(id: string, order: number, name = id): Employee {
   return {
@@ -347,7 +354,70 @@ describe("employees tab copy", () => {
     expect(employeesFeature).toContain("nth_items");
   });
 
-  it("removes the detail save button and saves detail settings immediately", () => {
+  it("keeps new employee details in history and retries the whole draft", async () => {
+    document.body.innerHTML = '<div id="global-message"></div>' + employeesTemplate + dialogsTemplate;
+    const feature = new EmployeeFeature({
+      employees: () => [], shifts: () => [], currentPeriod: () => null,
+      settingSummaries: () => [], onEmployeesSaved: vi.fn(),
+      onSettingSummariesInvalidated: async () => {}
+    });
+    const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
+    const weekly = () => document.querySelector<HTMLSelectElement>("[data-part-default]")!;
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    try {
+      feature.initialize();
+      click("#employee-add");
+      const dialog = document.querySelector<HTMLDialogElement>("#employee-retirement-dialog")!;
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+      click("#employee-set-retired-on");
+      expect(document.activeElement?.id).toBe("employee-retirement-cancel");
+      click("#employee-retirement-cancel");
+      click('[data-employee-tab="2"]');
+      document.querySelector<HTMLSelectElement>("#employee-shift-ban-add-select")!.value = "CATEGORY:NIGHT";
+      click("#employee-add-shift-ban");
+      click('[data-employee-tab="3"]');
+      weekly().value = "OFF";
+      weekly().dispatchEvent(new Event("change"));
+      click("#employee-undo");
+      expect(weekly().value).not.toBe("OFF");
+      click("#employee-redo");
+      expect(weekly().value).toBe("OFF");
+      click("#employee-add");
+      expect(document.querySelector('[data-employee-pane="3"]')?.hasAttribute("hidden")).toBe(false);
+      expect(weekly().value).not.toBe("OFF");
+      click("[data-employee-id]");
+      expect(weekly().value).toBe("OFF");
+      const search = document.querySelector<HTMLInputElement>("#employee-search")!;
+      search.value = "該当なし";
+      search.dispatchEvent(new Event("input"));
+      expect(document.querySelectorAll("[data-employee-id]")).toHaveLength(0);
+      expect(request).not.toHaveBeenCalled();
+      request.mockResolvedValueOnce(Response.json({details: [{row: 1, field: "defaults", message: "不正"}]}, {status: 400}));
+      expect(await feature.savePending()).toBe(false);
+      expect(dirtyDraftLabels()).toContain("職員");
+      expect(weekly().value).toBe("OFF");
+      const body = JSON.parse(request.mock.calls[0][1].body);
+      expect(body.items[0].defaults.items[0].request_type).toBe("OFF");
+      expect(body.items[0].restrictions.category_bans).toEqual(["NIGHT"]);
+      expect(body.items[1].defaults).toBeUndefined();
+      search.value = "";
+      request.mockResolvedValueOnce(Response.json({items: [employee("a", 10), employee("b", 20)], created: []}));
+      expect(await feature.savePending()).toBe(true);
+      expect(request.mock.calls[1][1].body).toBe(request.mock.calls[0][1].body);
+      expect(dirtyDraftLabels()).not.toContain("職員");
+      click("#employee-add");
+      click("#employee-reset");
+      expect(document.querySelectorAll("[data-employee-id]")).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+      unregisterDraft("employee-master");
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("uses only the master save button", () => {
     expect(employeesTemplate).not.toContain("employee-detail-settings-save");
     expect(employeesTemplate).toContain("employee-detail-settings-error");
     expect(employeesFeature).not.toContain("saveDetailSettings");

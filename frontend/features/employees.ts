@@ -3,6 +3,8 @@ import { byId, escapeHtml, setInlineError, showMessage } from "../core/dom";
 import { DraftStore, registerDraft, unregisterDraft } from "../core/draft";
 import { shiftDisplay, shiftTitle } from "../core/shift-display";
 import { persistUi } from "../core/state";
+import { EmployeeReview } from "./employee-review";
+import { linkedEmployeeChange } from "./employee-policy";
 import type {
   Employee,
   EmployeeRestriction,
@@ -61,10 +63,6 @@ function optionsHtml(items: string[][], value: string): string {
 
 function labelFor(items: string[][], value: string): string {
   return items.find(([key]) => key === value)?.[1] || value;
-}
-
-function halfDays(units: number | null | undefined): string {
-  return String((units || 0) / 2);
 }
 
 function yesNoBadge(value: boolean): string {
@@ -230,9 +228,43 @@ export function reorderEmployeesForVisibleDrop(
   return renumberEmployees(ordered);
 }
 
+type Settings = { restrictions: EmployeeRestriction; defaults: PartWeeklyDefaultsResponse };
+type EmployeeDraft = Employee & Partial<Settings>;
+
 export class EmployeeFeature {
+  private review = new EmployeeReview(
+    () => this.options.currentPeriod(),
+    () => this.renderChecks(),
+    (id, field) => this.openCheck(id, field)
+  );
+
+  refreshChecks(): void {
+    void this.review.refresh();
+  }
+
+  private renderChecks(): void {
+    if (!this.store || !document.getElementById("employee-check-summary")) return;
+    const rows = this.store.value.map(row => ({ ...this.loaded.get(row.id), ...row }));
+    this.review.render(rows, this.options.shifts(), this.currentId, this.store.dirty);
+  }
+
+  private openCheck(id: string, field?: string): void {
+    const rows = this.store?.value || [];
+    if (!rows.some(row => row.id === id)) return;
+    this.currentId = id;
+    this.render(rows);
+    const control = field ? document.getElementById(field) : null;
+    const pane = control?.closest<HTMLElement>("[data-employee-pane]");
+    if (pane) this.selectTab(pane.dataset.employeePane!);
+    const target = control || byId("employee-check-personal");
+    if (!target.matches("input,button,select")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "nearest" });
+  }
+  private loaded = new Map<string, Settings>();
+  private saving = false;
   private options: EmployeeFeatureOptions;
-  private store: DraftStore<Employee[]> | null = null;
+  private store: DraftStore<EmployeeDraft[]> | null = null;
   private unsubscribe: (() => void) | null = null;
   private currentId: string | null = null;
   private sorting = false;
@@ -243,8 +275,6 @@ export class EmployeeFeature {
   private restrictions: EmployeeRestriction | null = null;
   private partDefaults: PartWeeklyDefault[] | null = null;
   private partNthDefaults: PartNthWeekdayDefault[] | null = null;
-  private restrictionsSaving = false;
-  private partDefaultsSaving = false;
   private detailSettingsError = "";
 
   constructor(options: EmployeeFeatureOptions) {
@@ -252,6 +282,7 @@ export class EmployeeFeature {
   }
 
   initialize(): void {
+    this.review.bind();
     this.bindFilters();
     this.bindActions();
     this.resetStore(this.options.employees());
@@ -269,9 +300,11 @@ export class EmployeeFeature {
   }
 
   private resetStore(employees: Employee[]): void {
+    this.detailEmployeeId = null;
+    this.loaded.clear();
     this.unsubscribe?.();
     unregisterDraft("employee-master");
-    this.store = registerDraft("employee-master", new DraftStore(employees), "職員");
+    this.store = registerDraft("employee-master", new DraftStore<EmployeeDraft[]>(employees), "職員");
     this.unsubscribe = this.store.subscribe((items) => {
       this.render(items);
     });
@@ -294,14 +327,31 @@ export class EmployeeFeature {
     };
   }
 
-  private filtered(items: Employee[]): Employee[] {
-    const filters = this.filters();
-    const search = filters.employeeSearch.toLowerCase();
+  private summaries(items: EmployeeDraft[]) {
     const summaries = new Map(
       this.options
         .settingSummaries()
         .map((item) => [item.employee_id, item])
     );
+    for (const item of items) {
+      if (!item.restrictions && !item.defaults) continue;
+      const base = this.loaded.get(item.id);
+      const { allowed_shift_types, ...bans } = item.restrictions ?? base?.restrictions ?? emptyRestrictions();
+      const defaults = item.defaults ?? base?.defaults;
+      summaries.set(item.id, {
+        employee_id: item.id,
+        has_restrictions: Object.values(bans).some(list => list.length > 0),
+        has_weekday_defaults: Boolean(allowed_shift_types.length ||
+          defaults && [...defaults.items, ...defaults.nth_items].some(d => d.request_type || d.shift_type_id))
+      });
+    }
+    return summaries;
+  }
+
+  private filtered(items: Employee[]): Employee[] {
+    const filters = this.filters();
+    const search = filters.employeeSearch.toLowerCase();
+    const summaries = this.summaries(items);
     return items
       .filter((item) => {
         const summary = summaries.get(item.id);
@@ -341,11 +391,7 @@ export class EmployeeFeature {
 
   private render(items: Employee[]): void {
     const visible = this.filtered(items);
-    const summaries = new Map(
-      this.options
-        .settingSummaries()
-        .map((item) => [item.employee_id, item])
-    );
+    const summaries = this.summaries(items);
     const tbody = byId<HTMLTableSectionElement>("employee-table-body");
     tbody.innerHTML = visible
       .map((employee) => {
@@ -389,6 +435,7 @@ export class EmployeeFeature {
       .join("");
     this.bindRows();
     this.renderDetail();
+    this.renderChecks();
   }
 
   private bindRows(): void {
@@ -405,11 +452,12 @@ export class EmployeeFeature {
     });
   }
 
-  private update(id: string, patch: Partial<Employee>, render = true): void {
+  private update(id: string, patch: Partial<EmployeeDraft>, render = true): void {
     this.store?.mutate((items) => {
       const employee = items.find((item) => item.id === id);
       if (employee) Object.assign(employee, patch);
     }, render);
+    if (!render) this.renderChecks();
   }
 
   private bindDragRow(row: HTMLTableRowElement, id: string): void {
@@ -505,6 +553,7 @@ export class EmployeeFeature {
 
   private renderDetail(): void {
     const employee = this.store?.value.find((item) => item.id === this.currentId);
+    byId("employee-detail-title").textContent = employee ? `詳細設定：${employee.name}` : "詳細設定";
     byId("employee-detail-empty").hidden = Boolean(employee);
     byId("employee-detail-fields").hidden = !employee;
     if (!employee) {
@@ -514,18 +563,31 @@ export class EmployeeFeature {
     this.bindMasterDetailFields(employee);
     if (this.detailEmployeeId !== employee.id) {
       this.detailEmployeeId = employee.id;
-      this.restrictions = null;
-      this.partDefaults = null;
-      this.partNthDefaults = null;
-      this.restrictionsSaving = false;
-      this.partDefaultsSaving = false;
       this.detailSettingsError = "";
-      if (!employee.id.startsWith("new:")) void this.loadDetailSettings(employee.id);
+      if (employee.id.startsWith("new:")) {
+        this.loaded.set(employee.id, {
+          restrictions: emptyRestrictions(), defaults: { items: [], nth_items: [] }
+        });
+      } else if (!this.loaded.has(employee.id)) {
+        void this.loadDetailSettings(employee.id);
+      }
     }
+    const base = this.loaded.get(employee.id);
+    const defaults = employee.defaults ?? base?.defaults;
+    this.restrictions = employee.restrictions ?? base?.restrictions ?? null;
+    this.partDefaults = defaults?.items ?? null;
+    this.partNthDefaults = defaults?.nth_items ?? null;
     this.renderDetailSettings(employee);
   }
 
   private bindMasterDetailFields(employee: Employee): void {
+    const linked = (change: Partial<Employee>) => {
+      const current = this.store?.value.find(item => item.id === employee.id);
+      if (!current) return;
+      const { patch, notification } = linkedEmployeeChange(current, change);
+      this.update(employee.id, patch);
+      if (notification) showMessage(notification);
+    };
     const nameInput = byId<HTMLInputElement>("employee-basic-name");
     nameInput.value = employee.name;
     nameInput.oninput = () => this.update(employee.id, { name: nameInput.value }, false);
@@ -535,10 +597,7 @@ export class EmployeeFeature {
     floorSelect.innerHTML = optionsHtml(floors, employee.primary_floor);
     floorSelect.onchange = () => {
       const primaryFloor = floorSelect.value as Employee["primary_floor"];
-      this.update(employee.id, {
-        primary_floor: primaryFloor,
-        ...(primaryFloor === "COMMON" ? { can_cross_floor_support: false } : {})
-      });
+      linked({ primary_floor: primaryFloor });
     };
 
     const employmentSelect = byId<HTMLSelectElement>("employee-basic-employment");
@@ -564,11 +623,11 @@ export class EmployeeFeature {
     ];
     integerValues.forEach(([id, field]) => {
       const input = byId<HTMLInputElement>(id);
-      input.value = employee[field] === null ? "" : String(employee[field]);
-      input.onchange = () =>
-        this.update(employee.id, {
-          [field]: input.value === "" ? null : Number(input.value)
-        } as Partial<Employee>);
+      input.disabled = field === "extra_early_max" ? !employee.can_extra_early
+        : field !== "max_consecutive_days" && !employee.can_work_night;
+      input.max = field === "max_consecutive_days" ? "14" : "31";
+      if (field === "night_max") input.min = employee.can_work_night ? "1" : "0";
+      this.bindNumber(employee, input, field, 1);
     });
 
     const halfDayValues: Array<[string, keyof Employee]> = [
@@ -577,11 +636,7 @@ export class EmployeeFeature {
     ];
     halfDayValues.forEach(([id, field]) => {
       const input = byId<HTMLInputElement>(id);
-      input.value = halfDays(employee[field] as number);
-      input.onchange = () =>
-        this.update(employee.id, {
-          [field]: Math.round(Number(input.value || 0) * 2)
-        } as Partial<Employee>);
+      this.bindNumber(employee, input, field, 2);
     });
 
     const checks: Array<[string, keyof Employee]> = [
@@ -598,24 +653,33 @@ export class EmployeeFeature {
       const input = byId<HTMLInputElement>(id);
       const crossFloorForCommon =
         field === "can_cross_floor_support" && employee.primary_floor === "COMMON";
-      input.checked = crossFloorForCommon ? false : Boolean(employee[field]);
-      input.disabled = crossFloorForCommon;
+      input.disabled = crossFloorForCommon ||
+        (field === "can_be_night_leader" && !employee.can_work_night);
+      input.checked = !input.disabled && Boolean(employee[field]);
       input.title = crossFloorForCommon
         ? "共通職員は応援可の設定に関係なく全所属へ配置可能です。"
         : "";
-      input.onchange = () => {
-        const patch = { [field]: input.checked } as Partial<Employee>;
-        if (field === "can_work_night" && !input.checked) {
-          Object.assign(patch, {
-            can_be_night_leader: false,
-            night_min: 0,
-            night_target: 0,
-            night_max: 0
-          });
-        }
-        this.update(employee.id, patch);
-      };
+      input.onchange = () => linked({ [field]: input.checked });
     });
+  }
+
+  private bindNumber(employee: Employee, input: HTMLInputElement, field: keyof Employee, scale: number): void {
+    const value = employee[field] as number | null;
+    const display = value == null ? "" : String(value / scale);
+    if (input.value !== display && (input.value === "" || input.valueAsNumber * scale !== value))
+      input.value = display;
+    let previous = value;
+    const sync = () => {
+      const next = input.value === "" && !input.validity.badInput ? null : input.valueAsNumber * scale;
+      if (Object.is(previous, next)) return;
+      previous = next;
+      this.update(employee.id, { [field]: next }, false);
+    };
+    input.oninput = sync;
+    input.onchange = () => {
+      sync();
+      this.render(this.store?.value || []);
+    };
   }
 
   private renderRetirementManagement(employee: Employee): void {
@@ -664,10 +728,12 @@ export class EmployeeFeature {
       dialog.close();
     };
     dialog.showModal();
-    input.focus();
+    byId("employee-retirement-cancel").focus();
   }
 
   private async loadDetailSettings(employeeId: string): Promise<void> {
+    const store = this.store;
+    const stale = () => this.store !== store || this.currentId !== employeeId || this.loaded.has(employeeId);
     try {
       const [restrictions, partDefaults] = await Promise.all([
         api<EmployeeRestriction>(`/api/employees/${employeeId}/restrictions`),
@@ -675,14 +741,15 @@ export class EmployeeFeature {
           `/api/employees/${employeeId}/part-weekly-defaults`
         )
       ]);
-      if (this.currentId !== employeeId) return;
-      const normalizedPartDefaults = normalizePartDefaultsResponse(partDefaults);
-      this.restrictions = normalizeRestrictions(restrictions);
-      this.partDefaults = normalizedPartDefaults.items;
-      this.partNthDefaults = normalizedPartDefaults.nth_items;
-      this.detailSettingsError = "";
+      if (stale()) return;
+      this.loaded.set(employeeId, {
+        restrictions: normalizeRestrictions(restrictions),
+        defaults: normalizePartDefaultsResponse(partDefaults)
+      });
       this.renderDetail();
+      this.renderChecks();
     } catch (error) {
+      if (stale()) return;
       this.detailSettingsError =
         error instanceof Error ? error.message : "詳細設定を読み込めませんでした。";
       setInlineError(
@@ -838,21 +905,10 @@ export class EmployeeFeature {
   }
 
   private renderDetailSettings(employee: Employee): void {
-    const newEmployee = employee.id.startsWith("new:");
-    const loading = !this.restrictions || !this.partDefaults || !this.partNthDefaults;
-    const detailDisabled = newEmployee || loading;
-    const restrictionsDisabled = detailDisabled || this.restrictionsSaving;
-    const partDefaultsDisabled = detailDisabled || this.partDefaultsSaving;
-    if (newEmployee) {
-      setInlineError(
-        "employee-detail-settings-error",
-        "新規職員は、職員をまとめて保存した後に禁止設定を編集できます。"
-      );
-    } else if (loading) {
-      setInlineError("employee-detail-settings-error", "詳細設定を読み込み中です。");
-    } else {
-      setInlineError("employee-detail-settings-error", this.detailSettingsError);
-    }
+    const restrictionsDisabled = !this.restrictions;
+    const partDefaultsDisabled = !this.partDefaults || !this.partNthDefaults;
+    setInlineError("employee-detail-settings-error", this.detailSettingsError ||
+      (restrictionsDisabled ? "詳細設定を読み込み中です。" : ""));
 
     const restrictions = this.restrictions || emptyRestrictions();
     const shiftBanSelect = byId<HTMLSelectElement>("employee-shift-ban-add-select");
@@ -998,7 +1054,7 @@ export class EmployeeFeature {
       const nextRestrictions = cloneRestrictions(restrictions);
       if (nextRestrictions.allowed_shift_types.includes(shiftId)) return;
       nextRestrictions.allowed_shift_types.push(shiftId);
-      void this.saveRestrictions(employee, nextRestrictions, "勤務種既定を保存しました。");
+      void this.saveRestrictions(employee, nextRestrictions);
     };
     byId("employee-allowed-shift-list")
       .querySelectorAll<HTMLButtonElement>("[data-remove-allowed-shift]")
@@ -1009,7 +1065,7 @@ export class EmployeeFeature {
           nextRestrictions.allowed_shift_types = nextRestrictions.allowed_shift_types.filter(
             (id) => id !== shiftId
           );
-          void this.saveRestrictions(employee, nextRestrictions, "勤務種既定を保存しました。");
+          void this.saveRestrictions(employee, nextRestrictions);
         };
       });
     byId("employee-add-sequence-ban").onclick = () => {
@@ -1110,70 +1166,16 @@ export class EmployeeFeature {
     });
   }
 
-  private async saveRestrictions(
-    employee: Employee,
-    nextRestrictions: EmployeeRestriction,
-    successMessage = "禁止設定を保存しました。"
-  ): Promise<void> {
-    if (employee.id.startsWith("new:") || this.restrictionsSaving) return;
-    this.restrictionsSaving = true;
-    this.detailSettingsError = "";
-    this.renderDetailSettings(employee);
-    try {
-      await api(`/api/employees/${employee.id}/restrictions`, {
-        method: "PUT",
-        body: JSON.stringify(nextRestrictions)
-      });
-      const saved = await api<EmployeeRestriction>(
-        `/api/employees/${employee.id}/restrictions`
-      );
-      this.restrictions = normalizeRestrictions(saved);
-      await this.options.onSettingSummariesInvalidated().catch(() => undefined);
-      this.detailSettingsError = "";
-      showMessage(successMessage);
-    } catch (error) {
-      this.detailSettingsError =
-        error instanceof Error ? error.message : "禁止設定を保存できませんでした。";
-    } finally {
-      this.restrictionsSaving = false;
-      this.renderDetailSettings(employee);
-    }
+  private saveRestrictions(employee: Employee, restrictions: EmployeeRestriction): void {
+    this.update(employee.id, { restrictions });
   }
 
-  private async savePartDefaults(
+  private savePartDefaults(
     employee: Employee,
     items: PartWeeklyDefault[],
     nthItems: PartNthWeekdayDefault[]
-  ): Promise<void> {
-    if (employee.id.startsWith("new:") || this.partDefaultsSaving) return;
-    this.partDefaultsSaving = true;
-    this.detailSettingsError = "";
-    this.renderDetailSettings(employee);
-    try {
-      await api(`/api/employees/${employee.id}/part-weekly-defaults`, {
-        method: "PUT",
-        body: JSON.stringify({
-          items,
-          nth_items: nthItems
-        })
-      });
-      const partDefaults = normalizePartDefaultsResponse(
-        await api<PartWeeklyDefaultsResponse | PartWeeklyDefault[]>(
-          `/api/employees/${employee.id}/part-weekly-defaults`
-        )
-      );
-      this.partDefaults = partDefaults.items;
-      this.partNthDefaults = partDefaults.nth_items;
-      await this.options.onSettingSummariesInvalidated().catch(() => undefined);
-      this.detailSettingsError = "";
-      showMessage("曜日既定を保存しました。");
-    } catch (error) {
-      this.detailSettingsError =
-        error instanceof Error ? error.message : "曜日既定を保存できませんでした。";
-    } finally {
-      this.partDefaultsSaving = false;
-      this.renderDetailSettings(employee);
-    }
+  ): void {
+    this.update(employee.id, { defaults: { items, nth_items: nthItems } });
   }
 
   private bindFilters(): void {
@@ -1198,7 +1200,23 @@ export class EmployeeFeature {
     });
   }
 
+  private selectTab(tab: string): void {
+    document.querySelectorAll<HTMLElement>("[data-employee-pane]").forEach(panel => {
+      panel.hidden = panel.dataset.employeePane !== tab;
+    });
+    document.querySelectorAll<HTMLElement>("[data-employee-tab]").forEach(button => {
+      const selected = button.dataset.employeeTab === tab;
+      button.setAttribute("aria-pressed", String(selected));
+      button.className = selected ? "button-primary" : "button-secondary";
+    });
+  }
+
   private bindActions(): void {
+    document.querySelectorAll<HTMLElement>("[data-employee-tab]").forEach(button => {
+      button.onclick = () => this.selectTab(button.dataset.employeeTab!);
+    });
+    byId("employee-undo").onclick = () => this.store?.undo();
+    byId("employee-redo").onclick = () => this.store?.redo();
     byId("employee-add").addEventListener("click", () => {
       const id = `new:${crypto.randomUUID()}`;
       const maxOrder = Math.max(0, ...(this.store?.value.map((item) => item.display_order) || []));
@@ -1240,8 +1258,11 @@ export class EmployeeFeature {
       button.textContent = this.sorting ? "並べ替え中" : "並べ替え";
       this.render(this.store?.value || []);
     });
-    byId("employee-reset").addEventListener("click", () => this.store?.reset());
-    byId("employee-save").addEventListener("click", () => void this.save());
+    byId("employee-reset").addEventListener("click", () => {
+      this.store?.reset();
+      setInlineError("employee-error", "");
+    });
+    byId("employee-save").addEventListener("click", () => void this.savePending());
     document.addEventListener("keydown", (event) => {
       if (byId<HTMLElement>("employee-table-body").closest("[data-panel]")?.hasAttribute("hidden")) {
         return;
@@ -1260,7 +1281,7 @@ export class EmployeeFeature {
         this.moveVisible(this.currentId, event.key === "ArrowUp" ? -1 : 1);
         return;
       }
-      if (!(event.ctrlKey || event.metaKey)) return;
+      if (this.saving || !(event.ctrlKey || event.metaKey)) return;
       if (event.key.toLowerCase() === "z") {
         event.preventDefault();
         event.shiftKey ? this.store?.redo() : this.store?.undo();
@@ -1271,8 +1292,17 @@ export class EmployeeFeature {
     });
   }
 
-  private async save(): Promise<void> {
-    if (!this.store) return;
+  public async savePending(): Promise<boolean> {
+    if (!this.store || this.saving) return false;
+    if (!this.store.dirty) return true;
+    this.renderChecks();
+    if (this.review.focusError()) {
+      setInlineError("employee-error", "設定エラーを修正してください。変更はまだ保存されていません。");
+      return false;
+    }
+    this.saving = true;
+    const panel = byId("employee-save").closest<HTMLElement>("[data-panel]")!;
+    panel.inert = true;
     setInlineError("employee-error", "");
     const payload = this.store.value.map((item) => {
       const { code: _internalCode, ...editable } = item;
@@ -1283,18 +1313,37 @@ export class EmployeeFeature {
       };
     });
     try {
-      const result = await api<{ items: Employee[] }>("/api/employees/batch", {
-        method: "PUT",
-        body: JSON.stringify({ items: payload, delete_ids: [] })
-      });
-      this.options.onEmployeesSaved(result.items);
-      this.currentId = null;
+      const result = await this.review.save(payload);
+      if (!result) return false;
+      this.currentId = result.created?.find(c => c.client_id === this.currentId)?.id ?? this.currentId;
       this.resetStore(result.items);
+      this.options.onEmployeesSaved(result.items);
       showMessage("職員設定を保存しました。");
+      return true;
     } catch (error) {
-      const message =
-        error instanceof ApiRequestError ? error.message : "職員設定を保存できませんでした。";
+      let message = error instanceof ApiRequestError ? error.message : "職員設定を保存できませんでした。";
+      const detail = error instanceof ApiRequestError && error.details[0];
+      if (detail && detail.row) {
+        const item = this.store.value[detail.row - 1];
+        if (item) {
+          const field = detail.field || "";
+          const defaults = field.startsWith("defaults") || field.includes("allowed_shift_types") ||
+            detail.message?.includes("勤務種既定");
+          const basic = /^(name|employment_type|primary_floor|active|retired_on|hired_on|id)$/.test(field)
+            || detail.message?.includes("退職日");
+          const tab = defaults ? 3 : field.startsWith("restrictions") ? 2 : basic ? 0 : 1;
+          this.currentId = item.id;
+          this.selectTab(String(tab));
+          this.render(this.store.value);
+          const label = ["基本", "勤務条件", "禁止", "既定"][tab];
+          message = `${item.name || detail.row + "行目"}（${label}）：${detail.message || message}`;
+        }
+      }
       setInlineError("employee-error", message);
+      return false;
+    } finally {
+      panel.inert = false;
+      this.saving = false;
     }
   }
 }

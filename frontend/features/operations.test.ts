@@ -11,6 +11,7 @@ import { OperationsFeature } from "./operations";
 afterEach(() => {
   unregisterDraft("operations-test-dirty");
   unregisterDirtyProvider("operations-test-provider");
+  document.body.inert = false;
   document.body.innerHTML = "";
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -18,6 +19,55 @@ afterEach(() => {
 });
 
 describe("operations UI", () => {
+  it("monitors without interrupting work and locks the screen during pull", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = [
+      "global-message", "create-backup", "restore-cancel", "restore-form", "backup-list",
+      "sync-current-root", "sync-data-root", "sync-status", "sync-save-path", "sync-settings-error",
+      "sync-push", "sync-pull", "nas-chip", "nas-warning", "generate-status"
+    ].map(id => '<div id="' + id + '"></div>').join("");
+    const status = { configured: false, state: "idle", remote_changed: false,
+      local_changed: false, remote_snapshot_id: "abc" };
+    let checks = 0;
+    let finish!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/status")) checks++;
+      if (url.endsWith("/pull")) return new Promise<Response>(resolve => { finish = resolve; });
+      return Response.json(url.endsWith("/backups") ? [] : status);
+    }));
+    const feature = new OperationsFeature({
+      currentPeriod: () => null, onMasterImported: vi.fn(), onRequestsImported: vi.fn()
+    });
+    await feature.initialize();
+    expect(document.getElementById("nas-warning")?.hidden).toBe(true);
+    status.configured = true;
+    await vi.advanceTimersByTimeAsync(299999);
+    expect(checks).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checks).toBe(2);
+    expect(document.getElementById("nas-chip")?.dataset.tone).toBe("ok");
+    status.remote_changed = true;
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checks).toBe(3);
+    window.dispatchEvent(new Event("shiftplanner:inputs-saved"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checks).toBe(4);
+    window.dispatchEvent(new Event("shiftplanner:version-saved"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checks).toBe(5);
+    expect(document.querySelector("dialog")).toBeNull();
+    document.getElementById("sync-pull")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    document.querySelector<HTMLButtonElement>("dialog button")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.inert).toBe(true);
+    finish(Response.json({ error: "競合" }, { status: 409 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.inert).toBe(false);
+  });
+
   it("initializes without hidden Excel import and initial settings controls", async () => {
     vi.spyOn(window, "setInterval").mockReturnValue(
       {} as ReturnType<typeof window.setInterval>
@@ -147,12 +197,15 @@ describe("operations UI", () => {
     await feature.initialize();
 
     document.getElementById("sync-pull")?.click();
+    await vi.waitFor(() => expect(document.querySelector("dialog[aria-label]")).toBeTruthy());
+    expect(document.activeElement?.textContent).toBe("キャンセル");
+    document.querySelector<HTMLButtonElement>("dialog[aria-label] button")?.click();
     await new Promise((resolve) => window.setTimeout(resolve, 0));
 
     const pullCall = fetchMock.mock.calls.find(([url]) =>
       String(url).includes("/api/sync/pull")
     );
-    expect(pullCall).toBeTruthy();
+    expect(JSON.parse(String(pullCall?.[1]?.body))).toEqual({ expected_remote_snapshot_id: "abc" });
     expect(pullCall?.[1]?.method).toBe("POST");
   });
 
@@ -310,7 +363,7 @@ describe("operations UI", () => {
     vi.spyOn(window, "setInterval").mockReturnValue(
       {} as ReturnType<typeof window.setInterval>
     );
-    const confirmMock = vi.spyOn(window, "confirm").mockReturnValue(true);
+
     document.body.innerHTML = `
       <div id="global-message" hidden></div>
       <button id="create-backup" type="button"></button>
@@ -333,17 +386,10 @@ describe("operations UI", () => {
       <button id="sync-pull" type="button"></button>
       <button id="sync-push" type="button"></button>
     `;
-    let pushCount = 0;
+    document.body.insertAdjacentHTML("beforeend", '<span id="nas-chip"></span><div id="nas-warning" hidden><span id="nas-warning-text"></span></div><span id="dashboard-nas"></span><span id="sync-checked"></span>');
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/api/sync/push")) {
-        pushCount += 1;
-        if (pushCount === 1) {
-          return new Response(
-            JSON.stringify({ error: "NAS版が前回読込後に更新されています。", remote_changed: true }),
-            { status: 409, headers: { "Content-Type": "application/json" } }
-          );
-        }
         return new Response(JSON.stringify({ success: true, message: "NASへ保存しました。" }), {
           status: 200,
           headers: { "Content-Type": "application/json" }
@@ -361,7 +407,7 @@ describe("operations UI", () => {
               last_pushed_at: null,
               last_pulled_at: null,
               last_error: null,
-              remote_changed: false,
+              remote_changed: true,
               data_root: "data",
               local_database_path: "local.db"
             };
@@ -378,20 +424,24 @@ describe("operations UI", () => {
       onRequestsImported: vi.fn()
     });
     await feature.initialize();
-
+    expect(document.activeElement?.textContent).toBe("キャンセル");
+    expect(document.getElementById("nas-chip")?.dataset.tone).toBe("warn");
+    expect(document.getElementById("nas-warning")?.hidden).toBe(false);
+    expect(document.getElementById("dashboard-nas")?.textContent).toContain("変更");
+    expect(document.getElementById("sync-checked")?.textContent).toBeTruthy();
+    document.querySelector<HTMLButtonElement>("dialog[aria-label] button:last-child")?.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(document.querySelector("dialog[aria-label]")).toBeNull();
     document.getElementById("sync-push")?.click();
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-
-    const pushCalls = fetchMock.mock.calls.filter(([url]) =>
-      String(url).includes("/api/sync/push")
-    );
-    expect(confirmMock).toHaveBeenCalledWith(
-      "NAS版が前回読込後に更新されています。上書きしますか？"
-    );
-    expect(pushCalls).toHaveLength(2);
-    expect(JSON.parse(String(pushCalls[0][1]?.body))).toEqual({ force: false });
-    expect(JSON.parse(String(pushCalls[1][1]?.body))).toEqual({ force: true });
+    await vi.waitFor(() => expect(document.querySelector("dialog[aria-label]")).toBeTruthy());
+    document.querySelector<HTMLButtonElement>("dialog[aria-label] button")?.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const pushes = fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/sync/push"));
+    expect(pushes).toHaveLength(1);
+    expect(JSON.parse(String(pushes[0][1]?.body))).toEqual({ force: true, expected_remote_snapshot_id: "abc" });
   });
 
   it("shows snapshot details after NAS save succeeds", async () => {

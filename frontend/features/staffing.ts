@@ -201,6 +201,8 @@ export function expandStaffingGroupDraftState(
 
 export class StaffingFeature {
   private options: StaffingFeatureOptions;
+  private selectedGroupId = "";
+  private saving = false;
   private groupStore: DraftStore<StaffingGroupDraftState> | null = null;
   private unsubscribeGroups: (() => void) | null = null;
   private unregisterNewGroupDirtyProvider: (() => void) | null = null;
@@ -456,12 +458,26 @@ export class StaffingFeature {
       console.warn("Staffing group table is not available; skipping render.");
       return;
     }
-    tableBody.innerHTML = this.filteredGroups(state.weekdayGroups)
-      .map(
-        (group) => `<tr data-staffing-group-id="${escapeHtml(group.id)}">
-          <td><input data-group-field="name" value="${escapeHtml(group.name)}" aria-label="名称"></td>
-          <td>
-            <div class="min-w-48">
+    const groups = this.filteredGroups(state.weekdayGroups);
+    const selected = groups.find((group) => group.id === this.selectedGroupId) ?? groups[0];
+    this.selectedGroupId = selected?.id ?? "";
+    tableBody.innerHTML = groups.map((group) => `
+      <tr data-staffing-group-id="${escapeHtml(group.id)}" class="${group === selected ? "is-current" : ""}">
+        ${this.groupFields(group, false)}
+        <td>
+          <button type="button" class="button-secondary" data-action="detail-group">詳細</button>
+          <button type="button" class="button-secondary" data-action="duplicate-group">複製</button>
+          <button type="button" class="button-danger" data-action="delete-group">削除</button>
+        </td>
+      </tr>`).join("");
+    this.bindGroupRows(tableBody);
+    this.renderGroupDetail(selected);
+  }
+
+  private groupFields(group: WeekdayGroupDraft, detail: boolean): string {
+    const fields = [
+      `<input data-group-field="name" value="${escapeHtml(group.name)}" aria-label="名称">`,
+      `<div class="min-w-48">
               <div class="flex gap-2">
                 <select data-group-shift-select class="field-input" aria-label="対象勤務を選択">${this.shiftOptions(
                   group.member_shift_type_ids
@@ -472,10 +488,8 @@ export class StaffingFeature {
                 group.member_shift_type_ids,
                 "data-remove-group-shift"
               )}</div>
-            </div>
-          </td>
-          <td>
-            <div class="min-w-40">
+            </div>`,
+      `<div class="min-w-40">
               <div class="flex gap-2">
                 <select data-group-weekday-select class="field-input" aria-label="曜日を選択">${this.weekdayOptions(
                   group.weekdays
@@ -486,19 +500,31 @@ export class StaffingFeature {
                 group.weekdays,
                 "data-remove-group-weekday"
               )}</div>
-            </div>
-          </td>
-          <td><input data-group-field="min_count" type="number" min="0" max="99" value="${
+            </div>`,
+      `<input data-group-field="min_count" type="number" min="0" max="99" value="${
             group.min_count
-          }" aria-label="下限人数"></td>
-          <td><select data-group-field="active" aria-label="適用状態"><option value="true" ${
+          }" aria-label="下限人数">`,
+      `<select data-group-field="active" aria-label="適用状態"><option value="true" ${
             group.active ? "selected" : ""
-          }>適用中</option><option value="false" ${group.active ? "" : "selected"}>適用停止</option></select></td>
-          <td><button type="button" class="button-danger" data-action="delete-group">削除</button></td>
-        </tr>`
-      )
-      .join("");
-    this.bindGroupRows();
+          }>適用中</option><option value="false" ${group.active ? "" : "selected"}>適用停止</option></select>`
+    ];
+    if (!detail) {
+      fields[0] = `<span data-group-name>${escapeHtml(group.name)}</span>`;
+      fields[1] = escapeHtml(group.member_shift_type_ids.map((id) => this.shiftLabel(id)).join("、") || "未選択");
+      fields[2] = group.weekdays.map(weekdayLabel).join("、") || "未選択";
+    }
+    const labels = ["名称", "対象勤務", "曜日", "下限人数", "適用状態"];
+    return fields.map((field, index) => detail
+      ? `<div class="mt-2"><div>${labels[index]}</div>${field}</div>`
+      : `<td>${field}</td>`).join("");
+  }
+
+  private renderGroupDetail(group?: WeekdayGroupDraft): void {
+    const detail = byId("staffing-group-detail");
+    detail.innerHTML = group
+      ? `<div data-staffing-group-id="${escapeHtml(group.id)}">${this.groupFields(group, true)}</div>`
+      : "勤務グループを選択してください。";
+    this.bindGroupRows(detail);
   }
 
   private findGroup(state: StaffingGroupDraftState, id: string): WeekdayGroupDraft | undefined {
@@ -521,11 +547,50 @@ export class StaffingFeature {
     if (!render) this.updateGroupStatus();
   }
 
-  private bindGroupRows(): void {
-    byId("staffing-group-table-body")
-      .querySelectorAll<HTMLTableRowElement>("[data-staffing-group-id]")
-      .forEach((row) => {
+  private bindGroupRows(container: HTMLElement): void {
+    container.querySelectorAll<HTMLElement>("[data-staffing-group-id]").forEach((row) => {
         const id = row.dataset.staffingGroupId || "";
+        const select = () => {
+          if (!row.isConnected || id === this.selectedGroupId || !this.groupStore) return;
+          this.selectedGroupId = id;
+          container.querySelector(".is-current")?.classList.remove("is-current");
+          row.classList.add("is-current");
+          this.renderGroupDetail(this.findGroup(this.groupStore.value, id));
+        };
+        row.addEventListener("focusin", select);
+        row.addEventListener("click", select);
+        row.addEventListener("input", (event) => {
+          select();
+          const input = event.target as HTMLInputElement;
+          const field = input.dataset.groupField;
+          if (field !== "name" && field !== "min_count") return;
+          const other = container.id === "staffing-group-detail"
+            ? byId("staffing-group-table-body").querySelector(".is-current")
+            : byId("staffing-group-detail");
+          if (field === "name") {
+            const label = other?.querySelector("[data-group-name]");
+            if (label) label.textContent = input.value;
+            return;
+          }
+          const peer = other?.querySelector<HTMLInputElement>(`[data-group-field="${field}"]`);
+          if (peer) peer.value = input.value;
+        });
+        row.querySelector("[data-action='duplicate-group']")?.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.groupStore?.mutate((state) => {
+            const source = this.findGroup(state, id);
+            if (!source) return;
+            const [copy] = buildStaffingGroupDraftsFromForm({
+              name: source.name + "（複製）",
+              memberShiftTypeIds: [...source.member_shift_type_ids],
+              weekdays: [...source.weekdays],
+              minCount: source.min_count,
+              active: source.active
+            });
+            this.selectedGroupId = copy.id;
+            state.weekdayGroups.splice(state.weekdayGroups.indexOf(source) + 1, 0, copy);
+          });
+        });
         row.querySelector<HTMLInputElement>("[data-group-field='name']")?.addEventListener(
           "input",
           (event) => {
@@ -749,6 +814,7 @@ export class StaffingFeature {
     });
     byId("staffing-group-save").addEventListener("click", () => void this.saveGroups());
     document.addEventListener("keydown", (event) => {
+      if (this.saving) return;
       const section = document.getElementById("staffing-group-section");
       if (!section || section.closest("[data-panel]")?.hasAttribute("hidden")) {
         return;
@@ -783,14 +849,23 @@ export class StaffingFeature {
     }
     setInlineError("staffing-group-error", "");
     const groups = buildStaffingGroupDraftsFromForm(this.newGroup);
+    this.selectedGroupId = groups[0].id;
     this.groupStore?.mutate((state) => {
       state.weekdayGroups.push(...groups);
     });
     this.resetNewGroupForm();
   }
 
-  private async saveGroups(): Promise<void> {
-    if (!this.groupStore) return;
+  public async savePending(): Promise<boolean> {
+    return await this.saveGroups();
+  }
+
+  private async saveGroups(): Promise<boolean> {
+    if (!this.groupStore || this.saving) return false;
+    if (this.hasPendingNewGroupForm()) {
+      setInlineError("staffing-group-error", "入力中のグループがあります。「勤務グループを追加」を押してから保存してください。");
+      return false;
+    }
     const state = this.groupStore.value;
     if (
       state.weekdayGroups.some(
@@ -798,11 +873,11 @@ export class StaffingFeature {
       )
     ) {
       setInlineError("staffing-group-error", "対象勤務が空の勤務グループがあります。");
-      return;
+      return false;
     }
     if (state.weekdayGroups.some((item) => !item.deleted && item.weekdays.length === 0)) {
       setInlineError("staffing-group-error", "曜日が未設定の勤務グループがあります。");
-      return;
+      return false;
     }
     if (
       state.weekdayGroups.some(
@@ -812,18 +887,23 @@ export class StaffingFeature {
       )
     ) {
       setInlineError("staffing-group-error", "下限人数は0〜99で入力してください。");
-      return;
+      return false;
     }
     const duplicates = this.groupDuplicateMessages(state);
     if (duplicates.length) {
       setInlineError("staffing-group-error", duplicates.join("\n"));
-      return;
+      return false;
     }
     setInlineError("staffing-group-error", "");
     const payloadItems = expandStaffingGroupDraftState(state).map((item) => ({
       ...item,
       id: item.id && !item.id.startsWith("new:") ? item.id : null
     }));
+    const panel = byId("staffing-group-section").closest<HTMLElement>("[data-panel]");
+    if (!panel) return false;
+    const wasInert = Boolean(panel.inert);
+    this.saving = true;
+    panel.inert = true;
     try {
       const result = await api<{ items: StaffingGroupRule[] }>(
         "/api/staffing-group-rules/batch",
@@ -835,6 +915,7 @@ export class StaffingFeature {
       this.options.onGroupRulesSaved(result.items);
       this.resetGroupStore(result.items);
       showMessage("勤務グループ人数ルールを保存しました。");
+      return true;
     } catch (error) {
       setInlineError(
         "staffing-group-error",
@@ -842,6 +923,10 @@ export class StaffingFeature {
           ? error.message
           : "勤務グループ人数ルールを保存できませんでした。"
       );
+      return false;
+    } finally {
+      panel.inert = wasInert;
+      this.saving = false;
     }
   }
 }

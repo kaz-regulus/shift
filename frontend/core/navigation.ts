@@ -1,5 +1,5 @@
-import { byId } from "./dom";
-import { hasDirtyDrafts, resetDirtyDrafts } from "./draft";
+import { byId, showMessage } from "./dom";
+import { dirtyDraftLabels, hasDirtyDrafts, resetDirtyDrafts } from "./draft";
 import {
   loadPersistedUi,
   persistUi,
@@ -15,26 +15,57 @@ function normalizeView(view: string | undefined): ViewName {
     : "dashboard";
 }
 
+type SavePending = () => Promise<boolean>;
+let saveCurrent: SavePending | undefined;
+
+export function setDraftSaver(save: SavePending): void {
+  saveCurrent = save;
+}
+
 export async function confirmDiscardDrafts(): Promise<boolean> {
   if (!hasDirtyDrafts()) return true;
   const dialog = byId<HTMLDialogElement>("unsaved-dialog");
+  if (dialog.open) return false;
+  byId("unsaved-description").textContent = dirtyDraftLabels().join("、") + "に未保存の変更があります。保存して移動しますか？";
+  const save = byId<HTMLButtonElement>("unsaved-save");
   const discard = byId<HTMLButtonElement>("unsaved-discard");
   const cancel = byId<HTMLButtonElement>("unsaved-cancel");
   return new Promise((resolve) => {
+    let saving = false;
     const finish = (accepted: boolean) => {
+      save.removeEventListener("click", commit);
       discard.removeEventListener("click", accept);
       cancel.removeEventListener("click", reject);
       dialog.removeEventListener("cancel", onCancel);
       dialog.close();
-      if (accepted) resetDirtyDrafts();
       resolve(accepted);
     };
-    const accept = () => finish(true);
+    const commit = async () => {
+      if (saving) return;
+      saving = true;
+      save.disabled = discard.disabled = cancel.disabled = true;
+      save.textContent = "保存中…";
+      try {
+        const saved = await saveCurrent?.();
+        finish(Boolean(saved) && !hasDirtyDrafts());
+      } catch (error) {
+        showMessage(error instanceof Error ? error.message : "保存できませんでした。", "error");
+        finish(false);
+      } finally {
+        save.disabled = discard.disabled = cancel.disabled = false;
+        save.textContent = "保存して移動";
+      }
+    };
+    const accept = () => {
+      resetDirtyDrafts();
+      finish(!hasDirtyDrafts());
+    };
     const reject = () => finish(false);
     const onCancel = (event: Event) => {
       event.preventDefault();
-      finish(false);
+      if (!saving) finish(false);
     };
+    save.addEventListener("click", commit);
     discard.addEventListener("click", accept);
     cancel.addEventListener("click", reject);
     dialog.addEventListener("cancel", onCancel);
@@ -59,6 +90,7 @@ export async function showView(
     panel.hidden = panel.dataset.panel !== view;
   });
   persistUi({ view });
+  window.dispatchEvent(new CustomEvent("shiftplanner:view", {detail: view}));
   if (options.history !== "none") {
     writeUrlState({ view }, options.history || "push");
   }
@@ -72,8 +104,8 @@ export async function showView(
 
 export function initializeNavigation(): void {
   const restored = { ...loadPersistedUi(), ...readUrlState() };
-  const initialView = normalizeView(restored.view);
-  void showView(initialView, { history: "replace", force: true });
+  const initialView = normalizeView(readUrlState().view);
+  void showView(initialView, { history: "none", force: true });
   document.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((button) => {
     button.addEventListener("click", () => {
       void showView(button.dataset.view as ViewName);

@@ -1,4 +1,8 @@
 export type Employee = {
+  remembered_settings?: Partial<Pick<Employee,
+    "night_min" | "night_target" | "night_max" | "can_be_night_leader" |
+    "extra_early_max" | "can_cross_floor_support"
+  >>;
   id: string;
   code: string;
   name: string;
@@ -141,6 +145,7 @@ export type Assignment = {
 };
 
 export type Version = {
+  condition_changes?: Array<{label: string; before: string; after: string}> | null;
   id: string;
   version_number: number;
   status: string;

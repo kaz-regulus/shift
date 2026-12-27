@@ -24,6 +24,7 @@ from shift_planner.schemas import (
     ShiftTypeBatchPayload,
     StaffingRuleBatchPayload,
 )
+from shift_planner.services.employee_details import Writer, prepare_defaults, prepare_restrictions
 from shift_planner.services.employees import sync_night_capabilities
 from shift_planner.services.period_settings import ensure_period_employee_settings
 
@@ -68,7 +69,9 @@ def _active_periods(session: Session) -> list[SchedulePeriod]:
     ).all()
 
 
-def apply_employee_batch(session: Session, payload: EmployeeBatchPayload) -> dict[str, Any]:
+def apply_employee_batch(
+    session: Session, payload: EmployeeBatchPayload, *, commit: bool = True
+) -> dict[str, Any]:
     details: list[dict[str, str | int | None]] = []
     existing = {item.id: item for item in session.scalars(select(Employee)).all()}
     delete_ids = set(payload.delete_ids)
@@ -127,9 +130,29 @@ def apply_employee_batch(session: Session, payload: EmployeeBatchPayload) -> dic
         ),
         default=0,
     )
-    prepared: list[tuple[Any, dict[str, Any]]] = []
+    prepared: list[tuple[Any, dict[str, Any], list[Writer]]] = []
+    client_ids: set[str] = set()
     for row, item in enumerate(payload.items, start=1):
-        data = item.model_dump(exclude={"id", "client_id"})
+        if item.id and item.id not in existing:
+            continue
+        data = item.model_dump(exclude={"id", "client_id", "restrictions", "defaults"})
+        writers: list[Writer] = []
+        field = "client_id"
+        try:
+            if item.client_id:
+                if item.client_id in client_ids:
+                    raise ValueError("職員の仮IDが重複しています")
+                client_ids.add(item.client_id)
+            if item.restrictions is not None:
+                field = "restrictions"
+                writers.append(prepare_restrictions(session, item.restrictions))
+            if item.defaults is not None:
+                field = "defaults"
+                writers.append(prepare_defaults(session, item.defaults))
+        except ValueError as error:
+            details.append(_detail(
+                row=row, target_id=item.id or item.client_id, field=field, message=str(error)
+            ))
         if item.id:
             data["code"] = existing[item.id].code
         else:
@@ -152,7 +175,7 @@ def apply_employee_batch(session: Session, payload: EmployeeBatchPayload) -> dic
                 )
             )
         reserved_codes.add(code)
-        prepared.append((item, data))
+        prepared.append((item, data, writers))
 
     if details:
         raise BatchValidationError(details)
@@ -160,7 +183,7 @@ def apply_employee_batch(session: Session, payload: EmployeeBatchPayload) -> dic
     created: list[dict[str, str]] = []
     next_order = (session.scalar(select(func.max(Employee.display_order))) or 0) + 10
     periods = _active_periods(session)
-    for item, data in prepared:
+    for item, data, writers in prepared:
         employee = existing.get(item.id) if item.id else None
         if employee:
             for key, value in data.items():
@@ -191,12 +214,17 @@ def apply_employee_batch(session: Session, payload: EmployeeBatchPayload) -> dic
                 )
             created.append({"client_id": item.client_id or "", "id": employee.id, "code": employee.code})
         sync_night_capabilities(session, employee)
+        for write in writers:
+            write(employee.id)
 
     for employee_id in delete_ids:
         session.delete(existing[employee_id])
     for period in periods:
         ensure_period_employee_settings(session, period.id)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     employees = session.scalars(
         select(Employee).order_by(Employee.display_order, Employee.code)
     ).all()

@@ -1596,6 +1596,7 @@ def _save_result(
         solver_seconds=result.elapsed_seconds,
         relaxations=result_relaxations,
         input_fingerprint=context.input_fingerprint,
+        condition_snapshot=context.condition_snapshot,
     )
     session.add(version)
     session.flush()

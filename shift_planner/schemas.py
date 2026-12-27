@@ -1,8 +1,18 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictInt,
+    model_serializer,
+    model_validator,
+)
 
 from shift_planner.domain import (
     EmploymentType,
@@ -18,6 +28,16 @@ class ApiModel(BaseModel):
 
 
 class EmployeePayload(ApiModel):
+    remembered_settings: dict[str, StrictInt | StrictBool] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def serialize_employee(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        # Older clients omit this field on both single and batch updates.
+        if "remembered_settings" not in self.model_fields_set:
+            data.pop("remembered_settings", None)
+        return data
+
     code: str | None = Field(default=None, min_length=1, max_length=40)
     name: str = Field(min_length=1, max_length=120)
     employment_type: EmploymentType
@@ -44,6 +64,20 @@ class EmployeePayload(ApiModel):
 
     @model_validator(mode="after")
     def validate_ranges(self) -> EmployeePayload:
+        memory = self.remembered_settings
+        night_keys = ("night_min", "night_target", "night_max")
+        for key, value in memory.items():
+            if key in (*night_keys, "extra_early_max"):
+                if type(value) is not int or not 0 <= value <= 31:
+                    raise ValueError(f"記憶設定 {key} は0～31の整数で指定してください")
+            elif key in ("can_be_night_leader", "can_cross_floor_support"):
+                if type(value) is not bool:
+                    raise ValueError(f"記憶設定 {key} は真偽値で指定してください")
+            else:
+                raise ValueError("不明な記憶設定です")
+        counts = [memory[key] for key in night_keys if key in memory]
+        if counts != sorted(counts):
+            raise ValueError("記憶した夜勤回数の大小関係が不正です")
         if self.retired_on and self.hired_on and self.retired_on < self.hired_on:
             raise ValueError("退職日は入職日以降にしてください")
         if not self.night_min <= self.night_target <= self.night_max:
@@ -115,16 +149,6 @@ class PeriodDefaultsPayload(ApiModel):
 
 class EmployeeOrderPayload(ApiModel):
     employee_ids: list[str] = Field(min_length=1)
-
-
-class EmployeeBatchItem(EmployeePayload):
-    id: str | None = None
-    client_id: str | None = Field(default=None, max_length=80)
-
-
-class EmployeeBatchPayload(ApiModel):
-    items: list[EmployeeBatchItem] = Field(default_factory=list)
-    delete_ids: list[str] = Field(default_factory=list)
 
 
 class ShiftTypeBatchItem(ShiftTypePayload):
@@ -241,6 +265,20 @@ class PartNthWeekdayDefaultItem(ApiModel):
 class PartWeeklyDefaultsPayload(ApiModel):
     items: list[PartWeeklyDefaultItem] = Field(default_factory=list)
     nth_items: list[PartNthWeekdayDefaultItem] = Field(default_factory=list)
+
+
+class EmployeeBatchItem(EmployeePayload):
+    restrictions: EmployeeRestrictionPayload | None = None
+    defaults: PartWeeklyDefaultsPayload | None = None
+    id: str | None = None
+    client_id: str | None = Field(default=None, max_length=80)
+
+
+class EmployeeBatchPayload(ApiModel):
+    period_id: str | None = None
+    confirmed_warning_token: str | None = None
+    items: list[EmployeeBatchItem] = Field(default_factory=list)
+    delete_ids: list[str] = Field(default_factory=list)
 
 
 class ShiftRequestPayload(ApiModel):

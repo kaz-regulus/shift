@@ -75,6 +75,7 @@ class Employee(Base, TimestampMixin):
     extra_early_max: Mapped[int] = mapped_column(Integer, default=1)
     can_auto_half_day: Mapped[bool] = mapped_column(Boolean, default=True)
     can_cross_floor_support: Mapped[bool] = mapped_column(Boolean, default=False)
+    remembered_settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
     excluded_from_staffing_count: Mapped[bool] = mapped_column(Boolean, default=False)
     ignore_holiday_target: Mapped[bool] = mapped_column(Boolean, default=False)
     default_holiday_target_units: Mapped[int] = mapped_column(Integer, default=0)
@@ -143,6 +144,7 @@ class Employee(Base, TimestampMixin):
             "extra_early_max": self.extra_early_max,
             "can_auto_half_day": self.can_auto_half_day,
             "can_cross_floor_support": self.can_cross_floor_support,
+            "remembered_settings": self.remembered_settings or {},
             "excluded_from_staffing_count": self.excluded_from_staffing_count,
             "ignore_holiday_target": self.ignore_holiday_target,
             "default_holiday_target_units": self.default_holiday_target_units,
@@ -690,6 +692,7 @@ class ScheduleVersion(Base, TimestampMixin):
     solver_seconds: Mapped[float] = mapped_column(Float, default=0)
     relaxations: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     input_fingerprint: Mapped[str] = mapped_column(String(64))
+    condition_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
     period: Mapped[SchedulePeriod] = relationship(back_populates="versions")
     assignments: Mapped[list[Assignment]] = relationship(

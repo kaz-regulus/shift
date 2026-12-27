@@ -1081,6 +1081,7 @@ def create_edited_version(version_id: str, payload: EditVersionPayload) -> dict[
         solver_seconds=0,
         relaxations=[],
         input_fingerprint=source_version.input_fingerprint,
+        condition_snapshot=source_version.condition_snapshot,
     )
     session.add(version)
     session.flush()

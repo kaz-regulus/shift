@@ -41,6 +41,14 @@
 
   <div id="period-empty" class="empty-state mt-4">対象期間を選択してください。</div>
   <div id="period-workspace" class="mt-4 space-y-4" hidden>
+    <div class="grid-toolbar">
+      <button type="button" class="button-secondary" id="show-request" aria-pressed="true">勤務希望</button>
+      <button type="button" class="button-secondary" id="show-schedule" aria-pressed="false">生成後勤務表</button>
+      <button type="button" class="button-secondary" id="toggle-results" aria-controls="schedule-results" aria-expanded="true">警告・診断</button>
+    </div>
+    <p id="condition-alert" class="rounded-md bg-amber-100 text-amber-950 px-3 py-2 text-sm" role="status" hidden></p>
+    <div id="schedule-layout">
+    <div style="min-width:0">
     <section class="panel compact-panel" aria-labelledby="request-grid-title">
       <div class="grid-toolbar">
         <div><h3 id="request-grid-title">勤務希望</h3><p>コード・予約記号・勤務記号を貼り付けできます。</p></div>
@@ -66,6 +74,7 @@
         <button id="schedule-undo" type="button" class="button-secondary">元に戻す</button>
         <button id="schedule-redo" type="button" class="button-secondary">やり直す</button>
         <button id="save-schedule-edits" type="button" class="button-primary">新版として保存</button>
+        <button type="button" class="button-secondary" id="recheck-version">現在の条件で再検証</button>
         <a id="export-version" class="button-secondary pointer-events-none opacity-50" href="#">Excel出力</a>
         <button id="open-absence" type="button" class="button-secondary">欠勤登録</button>
         <button id="open-local-regenerate" type="button" class="button-secondary">局所再生成</button>
@@ -85,9 +94,17 @@
       </div>
     </section>
 
-    <section class="panel compact-panel">
-      <h3 class="font-semibold">警告・診断</h3>
-      <div id="warning-list" class="mt-3 text-sm text-slate-700"><p>警告はありません。</p></div>
+    </div>
+    <section id="schedule-results" class="panel compact-panel" tabindex="-1" aria-labelledby="results-title">
+      <div class="flex items-center justify-between gap-2">
+        <h3 id="results-title" class="font-semibold">条件差分・警告</h3>
+        <button type="button" id="close-results" class="button-secondary">閉じて表に戻る</button>
+      </div>
+      <div id="version-review" aria-live="polite"></div>
+      <h3 class="font-semibold">診断結果</h3>
+      <p id="diagnosis-stale" hidden>以前の条件での結果です。再診断してください。</p>
+      <div id="warning-list" class="mt-3 text-sm text-slate-700"></div>
     </section>
+    </div>
   </div>
 </section>

@@ -6,6 +6,7 @@ import {
 } from "../core/draft";
 import { byId, datesBetween, escapeHtml, setInlineError, showMessage } from "../core/dom";
 import { confirmDiscardDrafts } from "../core/navigation";
+import { confirmAction } from "../core/confirm";
 import { shiftDisplay, shiftTitle } from "../core/shift-display";
 import { loadPersistedUi, persistUi, writeUrlState } from "../core/state";
 import type {
@@ -568,7 +569,123 @@ function shiftCell(shift: ShiftType, fixed = false): GridCell {
   };
 }
 
+type ReviewedVersion = Version & {
+  condition_changes?: Array<{label: string; before: string; after: string}> | null;
+};
+
+export function conditionDiff(version: Pick<ReviewedVersion, "condition_changes">): string {
+  const changes = version.condition_changes;
+  if (!changes) return "旧版のため条件差分は不明です。";
+  return changes.length
+    ? changes.map(c => `${c.label}: ${c.before} → ${c.after}`).join("\n")
+    : "保存時からの条件変更はありません。";
+}
+
+type RepairChange = {
+  employee_id?: string;
+  target_date: string;
+  to_request_type?: string | null;
+};
+
+
 export class ScheduleFeature {
+  private gridIds = {request: [] as string[], schedule: [] as string[]};
+  private repairs: RepairChange[][] = [];
+
+  private refreshRepairs(): void {
+    if (!this.repairs.length) return;
+    const values = this.requestGrid?.values;
+    byId("warning-list").querySelectorAll<HTMLElement>("[data-repair]").forEach((badge, index) => {
+      const changes = this.repairs[index];
+      const done = changes?.length && changes.every(change => {
+        const id = change.employee_id;
+        if (!id || !this.gridIds.request.includes(id)) return false;
+        const value = values?.[id + ":" + change.target_date]?.value;
+        if (change.to_request_type === "PAID_LEAVE") return value === "request:PAID_LEAVE";
+        if (change.to_request_type !== null) return false;
+        return value === "" || this.period?.requests.some(r => r.employee_id === id &&
+          r.target_date === change.target_date && r.source === "PART_DEFAULT" &&
+          value === requestCell(r, this.options.shifts()).value);
+      });
+      badge.textContent = done ? "修正済み" : "";
+    });
+  }
+  private saving = false;
+
+  async savePending(): Promise<boolean> {
+    if (this.saving) return false;
+    const requests = this.requestGrid?.dirty || this.externalNightLeadersDirty();
+    const edits = this.scheduleGrid?.dirty;
+    if (!requests && !edits) return true;
+    if (!this.period || (requests && !this.requestGrid) || (edits && !this.version)) return false;
+    this.saving = true;
+    const workspace = byId("period-workspace");
+    workspace.inert = true;
+    try {
+      if (edits && !(await this.saveScheduleEdits(Boolean(requests)))) return false;
+      if (requests) await this.saveRequests();
+      return true;
+    } catch (error) {
+      setInlineError("schedule-action-error", error instanceof Error ? error.message : "保存できませんでした。");
+      return false;
+    } finally {
+      workspace.inert = false;
+      this.saving = false;
+    }
+  }
+
+  private showGrid(schedule: boolean): void {
+    const source = byId(schedule ? "request-grid" : "schedule-grid");
+    const target = byId(schedule ? "schedule-grid" : "request-grid");
+    const position = source.closest("section")!.hidden ? null : [source.scrollLeft, source.scrollTop];
+    for (const name of ["request", "schedule"]) {
+      const active = (name === "schedule") === schedule;
+      byId(name + "-grid").closest("section")!.hidden = !active;
+      byId("show-" + name).setAttribute("aria-pressed", String(active));
+    }
+    if (position && target.querySelector("table")) {
+      const focused = source.querySelector<HTMLElement>('[data-grid-row][tabindex="0"]');
+      const id = this.gridIds[schedule ? "request" : "schedule"][Number(focused?.dataset.gridRow)];
+      const row = this.gridIds[schedule ? "schedule" : "request"].indexOf(id);
+      // Both grids use the same period dates in chronological order.
+      const column = Number(focused?.dataset.gridColumn);
+      if (row >= 0 && Number.isInteger(column) && (schedule || !this.requestSelectionMode)) {
+        const cell = target.querySelector<HTMLButtonElement>(
+          `[data-grid-row="${row}"][data-grid-column="${column}"]`
+        );
+        if (!schedule) this.requestGrid?.setStartEditOnCellClick(false);
+        try {
+          cell?.click();
+        } finally {
+          if (!schedule) this.requestGrid?.setStartEditOnCellClick(true);
+        }
+      }
+      [target.scrollLeft, target.scrollTop] = position;
+    }
+  }
+
+  private showResults(open = true): void {
+    byId("schedule-results").hidden = !open;
+    byId("toggle-results").setAttribute("aria-expanded", String(open));
+  }
+
+  private async review(exportExcel: boolean): Promise<void> {
+    const version = this.version;
+    if (!version) return;
+    try {
+      const latest = await api<ReviewedVersion>(`/api/versions/${version.id}`);
+      if (version !== this.version) return;
+      this.version = latest;
+      this.renderWarnings();
+      this.showResults();
+      const errors = latest.current_rule_errors || [];
+      const message = [conditionDiff(latest), ...errors].join("\n");
+      if (exportExcel && await confirmAction(`第${latest.version_number}版（未保存の変更は含みません）\n${message}\nExcel出力しますか？`, "Excel出力") && this.version === latest)
+        window.location.assign(byId<HTMLAnchorElement>("export-version").href);
+    } catch (error) {
+      setInlineError("schedule-action-error", String(error));
+    }
+  }
   private options: ScheduleFeatureOptions;
   private period: PeriodDetail | null = null;
   private version: Version | null = null;
@@ -602,7 +719,7 @@ export class ScheduleFeature {
     if (!this.diagnosticId) return;
     const id = this.diagnosticId;
     this.diagnosticId = "";
-    byId("warning-list").replaceChildren();
+    byId("diagnosis-stale").hidden = !byId("warning-list").textContent;
     this.renderGenerationRelaxationCandidates([]);
     byId("diagnose-status").textContent = "診断結果を無効にしました。";
     void api(`/api/diagnostic-jobs/${id}`, {method: "DELETE"}).catch(() => {});
@@ -618,6 +735,31 @@ export class ScheduleFeature {
 
   initialize(): void {
     this.bindActions();
+    this.showGrid(false);
+    const panel = byId("schedule-title").closest("section")!;
+    const reasons = document.createElement("p");
+    reasons.className = "text-sm";
+    byId("period-workspace").before(reasons);
+    const updateReasons = () => {
+      const labels = Array.from(panel.querySelectorAll<HTMLButtonElement>("button:disabled:not(.hidden)"))
+        .filter(button => !button.closest("[hidden]:not([data-panel]), .hidden"))
+        .map(button => {
+          const reason = !this.period ? "対象期間を選択してください"
+            : button.id === "save-schedule-edits" && this.version ? "変更がありません。勤務表を編集してください"
+            : /undo|redo/.test(button.id) ? "操作履歴がありません"
+            : button.id.includes("relaxation") ? "候補がないか生成中です"
+            : button.id === "diagnose-schedule" ? "診断中です"
+            : /generate-schedule|adopt-improvement/.test(button.id) ? "処理中です"
+            : "保存版を選択してください";
+          button.title = reason;
+          return button.textContent + "：" + reason;
+        });
+      reasons.textContent = labels.join(" / ");
+    };
+    new MutationObserver(updateReasons).observe(panel, {
+      subtree: true, attributes: true, attributeFilter: ["disabled", "hidden"]
+    });
+    updateReasons();
     window.addEventListener("shiftplanner:inputs-saved", () => this.invalidateSearches());
     window.addEventListener("shiftplanner:draftchange", () => {
       if ((this.diagnosticId || this.improvementId || this.generationJobId) && hasDirtyDrafts())
@@ -835,7 +977,14 @@ export class ScheduleFeature {
     updateHistory = true,
     preferredVersionId?: string | null
   ): Promise<void> {
-    if (this.period && this.period.id !== periodId) this.invalidateSearches();
+    const previousGrid = byId(byId("show-request").getAttribute("aria-pressed") === "true"
+      ? "request-grid" : "schedule-grid");
+    const position = this.period?.id === periodId ? [previousGrid.scrollLeft, previousGrid.scrollTop] : null;
+    if (this.period && this.period.id !== periodId) {
+      this.invalidateSearches();
+      this.repairs = [];
+      byId("warning-list").querySelectorAll("[data-repair]").forEach(badge => badge.remove());
+    }
     this.requestGrid?.destroy();
     this.requestGrid = null;
     this.scheduleGrid?.destroy();
@@ -877,6 +1026,10 @@ export class ScheduleFeature {
     this.renderRequestGrid();
     await this.renderVersions(preferredVersionId);
     this.renderVersionActionOptions();
+    if (position) {
+      const grid = byId(this.version ? "schedule-grid" : "request-grid");
+      [grid.scrollLeft, grid.scrollTop] = position;
+    }
   }
 
   private renderRequestGrid(): void {
@@ -906,6 +1059,7 @@ export class ScheduleFeature {
           : { value: "", display: "" };
       }
     }
+    this.gridIds.request = employees.map(e => e.id);
     this.requestGrid = new ExcelGrid({
       key: `requests:${this.period.id}`,
       label: "勤務希望",
@@ -940,9 +1094,14 @@ export class ScheduleFeature {
       },
       onStatus: (status) => this.renderGridStatus("request", status)
     });
+    this.refreshRepairs();
   }
 
   private renderGridStatus(prefix: "request" | "schedule", status: GridStatus): void {
+    if (prefix === "schedule") {
+      byId<HTMLButtonElement>("save-schedule-edits").disabled = !this.version || !status.dirty;
+    }
+    if (prefix === "request") this.refreshRepairs();
     if (status.dirty) this.invalidateSearches();
     byId(`${prefix}-status`).textContent = `選択 ${status.selected} / 未保存 ${status.dirty} / エラー ${status.errors}`;
     setInlineError(
@@ -1027,6 +1186,7 @@ export class ScheduleFeature {
     link.classList.remove("pointer-events-none", "opacity-50");
     this.renderScheduleGrid();
     this.renderWarnings();
+    this.showGrid(true);
   }
 
   private renderScheduleGrid(): void {
@@ -1075,6 +1235,7 @@ export class ScheduleFeature {
         };
       }
     });
+    this.gridIds.schedule = employees.map(e => e.id);
     this.scheduleGrid = new ExcelGrid({
       key: `schedule:${this.version.id}`,
       label: "生成後勤務表",
@@ -1281,7 +1442,18 @@ export class ScheduleFeature {
           )
           .join("")}</ul>`
       : "<p>警告はありません。</p>";
-    byId("warning-list").innerHTML = `${currentRuleHtml}${warningHtml}`;
+    const review = byId("version-review");
+    const alert = byId("condition-alert");
+    const changes = this.version?.condition_changes;
+    alert.hidden = changes?.length === 0 && !currentRuleErrors.length;
+    alert.textContent = [
+      changes == null ? "旧版のため生成時の条件と比較できません。" :
+        changes.length ? `生成後に条件が${changes.length}件変わりました。以前の勤務表を表示しています。` : "",
+      currentRuleErrors.length ? `現在の条件に合わない箇所が${currentRuleErrors.length}件あります。` : "",
+      "「警告・診断」で詳細を確認してください。"
+    ].join("");
+    review.innerHTML = `<p style="white-space:pre-wrap">${escapeHtml(conditionDiff(this.version as ReviewedVersion))}</p>${currentRuleHtml}${warningHtml}`;
+    if (currentRuleErrors.length) this.showResults();
   }
 
   private renderVersionActionOptions(): void {
@@ -1315,8 +1487,17 @@ export class ScheduleFeature {
   }
 
   private setVersionActionAvailability(available: boolean): void {
+    if (!available) byId("condition-alert").hidden = true;
     byId<HTMLButtonElement>("finalize-version").disabled = !available;
+    if (!available) {
+      byId("version-review").textContent = "保存版が選択されていません。";
+      this.showGrid(false);
+    }
+    for (const id of ["recheck-version", "schedule-fill", "save-schedule-edits", "open-absence", "open-local-regenerate"])
+      byId<HTMLButtonElement>(id).disabled = !available;
     const link = byId<HTMLAnchorElement>("export-version");
+    link.setAttribute("aria-disabled", String(!available));
+    link.title = available ? "" : "保存版を選択してください";
     if (!available) {
       link.href = "#";
       link.classList.add("pointer-events-none", "opacity-50");
@@ -1415,19 +1596,21 @@ export class ScheduleFeature {
       `勤務希望を保存しました。${adjustmentMessage}反映するには再生成してください。` +
         (banOverrideMessage ? `\n${banOverrideMessage}` : "")
     );
-    await this.loadPeriod(this.period.id, false, null);
+    await this.loadPeriod(this.period.id, false, this.version?.id ?? null);
+    this.showGrid(false);
   }
 
-  private async saveScheduleEdits(): Promise<void> {
-    if (!this.version || !this.scheduleGrid) return;
+  private async saveScheduleEdits(deferReload = false): Promise<boolean> {
+    if (!this.version || !this.scheduleGrid) return false;
     const changes = this.scheduleGrid.changedCells();
-    if (!changes.length) return;
+    if (!changes.length) return true;
     if (changes.some((change) => !change.after.value)) {
       setInlineError(
         "schedule-edit-error",
         "勤務表は空欄にできません。休みにする場合は休みの勤務区分を設定してください。"
       );
-      return;
+      this.showGrid(true);
+      return false;
     }
     const result = await api<{ version: Version }>(`/api/versions/${this.version.id}/edit`, {
       method: "POST",
@@ -1442,9 +1625,12 @@ export class ScheduleFeature {
       })
     });
     showMessage(`${changes.length}セルの変更を1つの新版として保存しました。`);
-    if (this.period) {
+    this.scheduleGrid.commit();
+    if (deferReload) this.version = result.version;
+    else if (this.period) {
       await this.loadPeriod(this.period.id, false, result.version.id);
     }
+    return true;
   }
 
   private openAbsenceDialog(): void {
@@ -1467,6 +1653,7 @@ export class ScheduleFeature {
         "schedule-edit-error",
         "生成後勤務表の欠勤対象セルを選択してください。"
       );
+
       return;
     }
     const employeeSelect = byId<HTMLSelectElement>("absence-employee");
@@ -1478,7 +1665,7 @@ export class ScheduleFeature {
     byId<HTMLInputElement>("absence-start").value = selected.targetDate;
     byId<HTMLInputElement>("absence-end").value = this.period?.end_date || selected.targetDate;
     byId<HTMLDialogElement>("absence-dialog").showModal();
-    employeeSelect.focus();
+    byId("absence-cancel").focus();
   }
 
   private renderAbsenceRelaxationCandidates(candidates: AbsenceRelaxationCandidate[]): void {
@@ -1860,6 +2047,7 @@ export class ScheduleFeature {
           return;
         }
         this.initialVersionId = job.version.id;
+        window.dispatchEvent(new Event("shiftplanner:version-saved"));
         await this.loadPeriod(job.period_id, false, job.version.id);
         if (this.generationJobId !== jobId) return;
       }
@@ -1898,6 +2086,11 @@ export class ScheduleFeature {
         "schedule-action-error",
         this.generationJobError(job) || "生成できませんでした。"
       );
+      const failure = job as GenerationJob & {timed_out?: boolean; solver_status?: string};
+      const timedOut = failure.timed_out || /timeout|時間切れ|制限時間|タイムアウト|時間内に/i.test(
+        [failure.solver_status, this.generationJobError(job)].join(" ")
+      ) || (job.max_seconds > 0 && job.elapsed_seconds >= job.max_seconds);
+      if (job.status === "failed" && !timedOut && this.period?.id === job.period_id) void this.diagnoseStructured();
     } catch (error) {
       if (this.generationJobId !== jobId) return;
       this.clearGenerationJob();
@@ -2060,6 +2253,7 @@ export class ScheduleFeature {
       showMessage("未保存の変更を保存し、生成が終了してから診断してください。", "error");
       return;
     }
+    this.showResults();
     this.invalidateDiagnosis();
     const epoch = this.diagnosticEpoch;
     this.renderGenerationRelaxationCandidates([]);
@@ -2149,6 +2343,8 @@ export class ScheduleFeature {
             impact: string;
             resolved_issue_codes: string[];
             changes: Array<{
+              employee_id?: string;
+              to_request_type?: string | null;
               employee_name: string;
               target_date: string;
               from: string;
@@ -2303,7 +2499,7 @@ export class ScheduleFeature {
               <ol class="mt-3 space-y-3">${repairOptions
               .map(
                 (suggestion) => `<li class="rounded-md border border-emerald-200 bg-white p-3">
-                  <strong>${escapeHtml(suggestion.message)}</strong>
+                  <strong>${escapeHtml(suggestion.message)}</strong> <strong data-repair></strong>
                   <ul class="mt-2 list-disc pl-5">${suggestion.changes
                     .map((change) => {
                       const datePrefix = change.target_date
@@ -2321,6 +2517,7 @@ export class ScheduleFeature {
               .join("")}</ol>
             </div>`
           : "";
+        byId("diagnosis-stale").hidden = true;
         byId("warning-list").innerHTML =
           diagnosticHtml ||
           issueHtml ||
@@ -2333,6 +2530,8 @@ export class ScheduleFeature {
             : `<p>${escapeHtml(
                 result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
               )}</p>`;
+        this.repairs = repairOptions.map(option => option.changes);
+        this.refreshRepairs();
         if (!result.done) {
           if (repairOptions.length) button.textContent = "追加案を探索中...";
           continue;
@@ -2356,7 +2555,33 @@ export class ScheduleFeature {
     }
   }
 
+  public selectWorkspace(mode: "request" | "schedule"): void {
+    this.showGrid(mode === "schedule");
+  }
+
   private bindActions(): void {
+    for (const mode of ["request", "schedule"] as const) {
+      const button = byId("show-" + mode);
+      button.onclick = async () => {
+        if (button.getAttribute("aria-pressed") === "true" || this.saving) return;
+        if (await confirmDiscardDrafts()) this.selectWorkspace(mode);
+      };
+    }
+    byId("toggle-results").onclick = () => {
+      this.showResults();
+      const panel = byId("schedule-results");
+      panel.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "start" });
+    };
+    byId("close-results").onclick = () => {
+      this.showResults(false);
+      byId("toggle-results").focus();
+    };
+    byId("recheck-version").onclick = () => void this.review(false);
+    byId("export-version").onclick = event => {
+      event.preventDefault();
+      void this.review(true);
+    };
     byId("request-grid").addEventListener("input", (event) => {
       const input = event.target;
       if (!(input instanceof HTMLInputElement)) return;
@@ -2393,12 +2618,14 @@ export class ScheduleFeature {
     byId<HTMLSelectElement>("period-select").addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
       const previous = this.period?.id || "";
+      const target = select.value;
       void (async () => {
         if (!(await confirmDiscardDrafts())) {
           select.value = previous;
           return;
         }
-        await this.loadPeriod(select.value);
+        select.value = target;
+        await this.loadPeriod(target);
       })();
     });
     byId("delete-period").addEventListener("click", () => {
@@ -2407,12 +2634,14 @@ export class ScheduleFeature {
     byId<HTMLSelectElement>("version-select").addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
       const previous = this.version?.id || "";
+      const target = select.value;
       void (async () => {
         if (!(await confirmDiscardDrafts())) {
           select.value = previous;
           return;
         }
-        await this.loadVersion(select.value);
+        select.value = target;
+        await this.loadVersion(target);
       })();
     });
     byId("request-fill").addEventListener("click", () => {
@@ -2435,11 +2664,7 @@ export class ScheduleFeature {
     );
     byId("request-undo").addEventListener("click", () => this.requestGrid?.undo());
     byId("request-redo").addEventListener("click", () => this.requestGrid?.redo());
-    byId("save-requests").addEventListener("click", () =>
-      void this.saveRequests().catch((error) =>
-        setInlineError("request-error", error instanceof Error ? error.message : "保存できませんでした。")
-      )
-    );
+    byId("save-requests").onclick = () => void this.savePending();
     byId("schedule-fill").addEventListener("click", () => {
       const shift = this.options
         .shifts()
@@ -2460,14 +2685,7 @@ export class ScheduleFeature {
     });
     byId("schedule-undo").addEventListener("click", () => this.scheduleGrid?.undo());
     byId("schedule-redo").addEventListener("click", () => this.scheduleGrid?.redo());
-    byId("save-schedule-edits").addEventListener("click", () =>
-      void this.saveScheduleEdits().catch((error) =>
-        setInlineError(
-          "schedule-edit-error",
-          error instanceof Error ? error.message : "新版を保存できませんでした。"
-        )
-      )
-    );
+    byId("save-schedule-edits").onclick = () => void this.savePending();
     byId("generate-schedule").addEventListener("click", () => void this.generate());
     byId("diagnose-schedule").addEventListener("click", () => void this.diagnoseStructured());
     byId("generation-relaxation-submit").addEventListener("click", () => {
@@ -2578,7 +2796,7 @@ export class ScheduleFeature {
     byId("open-local-regenerate").addEventListener("click", () => {
       if (!this.version) return;
       byId<HTMLDialogElement>("local-regenerate-dialog").showModal();
-      byId<HTMLInputElement>("local-start").focus();
+      byId("local-cancel").focus();
     });
     byId("local-cancel").addEventListener("click", () =>
       byId<HTMLDialogElement>("local-regenerate-dialog").close()
@@ -2637,6 +2855,6 @@ export class ScheduleFeature {
     byId<HTMLButtonElement>("delete-period-confirm").disabled = true;
     setInlineError("delete-period-error", "");
     dialog.showModal();
-    input.focus();
+    byId("delete-period-cancel").focus();
   }
 }

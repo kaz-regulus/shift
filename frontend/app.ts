@@ -1,7 +1,7 @@
 import { api } from "./core/api";
 import { byId, showMessage } from "./core/dom";
 import { dirtyDraftCount } from "./core/draft";
-import { initializeNavigation } from "./core/navigation";
+import { initializeNavigation, setDraftSaver } from "./core/navigation";
 import { loadPersistedUi, state, type PersistedUiState } from "./core/state";
 import type {
   Employee,
@@ -11,6 +11,7 @@ import type {
   StaffingGroupRule
 } from "./core/types";
 import { EmployeeFeature } from "./features/employees";
+import { initializeDashboard } from "./features/dashboard";
 import { OperationsFeature } from "./features/operations";
 import { ScheduleFeature } from "./features/schedule";
 import { ShiftFeature } from "./features/shifts";
@@ -27,6 +28,7 @@ let shiftsFeature: ShiftFeature;
 let staffingFeature: StaffingFeature;
 let scheduleFeature: ScheduleFeature;
 let operationsFeature: OperationsFeature;
+let refreshDashboard: (() => void) | undefined;
 
 function startBrowserLifecycleHeartbeat(): void {
   const heartbeat = () => {
@@ -92,21 +94,26 @@ function applyPersistedFilters(): void {
   });
 }
 
+async function refreshMetrics(): Promise<void> {
+  const stats = await api<{ employees: number; periods: number; versions: number }>("/api/stats");
+  byId("metric-employees").textContent = String(stats.employees);
+  byId("metric-periods").textContent = String(stats.periods);
+  byId("metric-versions").textContent = String(stats.versions);
+}
+
 async function loadBootstrap(refreshFeatures = true): Promise<void> {
-  const [bootstrap, groupRules, settingSummaries, stats] = await Promise.all([
+  const [bootstrap, groupRules, settingSummaries] = await Promise.all([
     api<Bootstrap>("/api/bootstrap"),
     api<StaffingGroupRule[]>("/api/staffing-group-rules"),
     api<EmployeeSettingSummary[]>("/api/employees/setting-summaries"),
-    api<{ employees: number; periods: number; versions: number }>("/api/stats")
+    refreshMetrics()
   ]);
   state.employees = bootstrap.employees;
   state.employeeSettingSummaries = settingSummaries;
   state.shifts = bootstrap.shift_types;
   state.periods = bootstrap.periods;
   state.staffingGroupRules = groupRules;
-  byId("metric-employees").textContent = String(stats.employees);
-  byId("metric-periods").textContent = String(stats.periods);
-  byId("metric-versions").textContent = String(stats.versions);
+  refreshDashboard?.();
   if (!refreshFeatures) return;
   employeesFeature.refresh(state.employees);
   shiftsFeature.refresh(state.shifts);
@@ -122,7 +129,10 @@ async function refreshEmployeeSettingSummaries(): Promise<void> {
 }
 
 function updateDirtyStatus(): void {
-  byId("global-dirty-count").textContent = `未保存 ${dirtyDraftCount()}`;
+  const count = dirtyDraftCount();
+  const chip = byId("global-dirty-count");
+  chip.textContent = count ? `このPC：未保存 ${count}区分` : "このPC：保存済み";
+  chip.dataset.tone = count ? "warning" : "ok";
 }
 
 async function initialize(): Promise<void> {
@@ -155,6 +165,7 @@ async function initialize(): Promise<void> {
     shifts: () => state.shifts,
     onGroupRulesSaved: (rules) => {
       state.staffingGroupRules = rules;
+      scheduleFeature.refreshBootstrap();
     }
   });
   scheduleFeature = new ScheduleFeature({
@@ -163,9 +174,12 @@ async function initialize(): Promise<void> {
     periods: () => state.periods,
     onPeriodChanged: (period) => {
       state.period = period;
+      employeesFeature.refreshChecks();
+      refreshDashboard?.();
     },
     onVersionChanged: (version) => {
       state.version = version;
+      refreshDashboard?.();
     },
     onPeriodCreated: async (period) => {
       state.periods = [period, ...state.periods.filter((item) => item.id !== period.id)];
@@ -183,11 +197,26 @@ async function initialize(): Promise<void> {
     }
   });
 
+  setDraftSaver(async () => {
+    switch (state.view) {
+      case "employees": return employeesFeature.savePending();
+      case "shifts": return shiftsFeature.savePending();
+      case "staffing": return staffingFeature.savePending();
+      case "schedule": return scheduleFeature.savePending();
+      default: return false;
+    }
+  });
   employeesFeature.initialize();
   shiftsFeature.initialize();
   staffingFeature.initialize();
   scheduleFeature.initialize();
-  await operationsFeature.initialize();
+  refreshDashboard = initializeDashboard(scheduleFeature);
+  window.addEventListener("shiftplanner:view", () => {
+    if (state.view === "dashboard") {
+      void refreshMetrics().catch(() => showMessage("概要の件数を更新できませんでした。", "error"));
+    }
+  });
+  void operationsFeature.initialize().catch(error => showMessage(String(error), "error"));
   window.addEventListener("shiftplanner:urlstate", (event) => {
     const detail = (event as CustomEvent<Partial<PersistedUiState>>).detail;
     void scheduleFeature.applyUrlState(detail.periodId, detail.versionId).catch((error) => {
@@ -197,9 +226,13 @@ async function initialize(): Promise<void> {
       );
     });
   });
-  await scheduleFeature.restore();
-
   window.addEventListener("shiftplanner:draftchange", updateDirtyStatus);
+  await scheduleFeature.restore();
+  if (!state.period) employeesFeature.refreshChecks();
+  window.addEventListener("shiftplanner:view", () => {
+    if (state.view === "employees") employeesFeature.refreshChecks();
+  });
+
   updateDirtyStatus();
   startBrowserLifecycleHeartbeat();
   byId("connection-status").textContent = "接続済み";

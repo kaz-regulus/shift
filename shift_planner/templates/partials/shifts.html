@@ -6,6 +6,7 @@
     </div>
     <div class="flex gap-2">
       <button id="shift-add" type="button" class="button-secondary">勤務追加</button>
+      <button id="shift-edit-toggle" type="button" class="button-secondary" aria-pressed="false">一覧編集</button>
       <button id="shift-sort-toggle" type="button" class="button-secondary" aria-pressed="false">並べ替え</button>
       <button id="shift-reset" type="button" class="button-secondary">全取消</button>
       <button id="shift-save" type="button" class="button-primary">まとめて保存</button>
@@ -35,6 +36,7 @@
     </div>
     <aside id="shift-detail" class="detail-panel">
       <h3 id="shift-detail-title">詳細設定</h3>
+      <p class="text-sm text-slate-600">「一覧編集」をオンにすると一覧で直接編集できます。使用状態はチェックありで使用中です。</p>
       <p id="shift-detail-empty" class="text-sm text-slate-600">勤務区分を選択してください。</p>
       <div id="shift-detail-fields" class="space-y-3" hidden>
         <section class="rounded-md border border-slate-200 p-3">

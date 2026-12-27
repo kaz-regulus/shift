@@ -1,0 +1,12 @@
+#schedule-layout {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+#schedule-layout [hidden] { display: none; }
+#schedule-results { overflow-wrap: anywhere; }
+#diagnosis-stale { color: #92400e; font-weight: bold; }
+#period-workspace button[aria-pressed="true"] { background: #164e63; color: white; }
+#period-workspace button:disabled { cursor: not-allowed; }
+#schedule-results { min-width: 0; scroll-margin-top: 4rem; }

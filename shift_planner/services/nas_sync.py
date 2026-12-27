@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
+from contextlib import closing
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,63 @@ DATA_DIR_NAME = "ShiftPlannerData"
 CURRENT_NAME = "current.zip"
 STATE_NAME = "sync-state.json"
 LOCK_NAME = "edit.lock"
+UNSPECIFIED = object()
+
+
+class _RemoteChanged(Exception):
+    pass
+
+
+def _local_digest() -> str:
+    # Compare fresh SQLite backups, including committed WAL pages, not live file bytes.
+    config = current_app.config["APP_CONFIG"]
+    with tempfile.TemporaryDirectory(dir=config.sync_work_dir) as directory:
+        path = Path(directory) / "local.db"
+        uri = config.database_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(path)) as db:
+            source.backup(db)
+        return _snapshot_id(path)
+
+
+def _local_changed(state: dict[str, Any]) -> bool | None:
+    baseline = state.get("local_digest")
+    if not baseline:
+        return None
+    try:
+        return _local_digest() != baseline
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _exclusive_sync(operation):
+    @wraps(operation)
+    def run(*args, **kwargs):
+        try:
+            root, _, _ = _sync_paths()
+            root.mkdir(parents=True, exist_ok=True)
+            guard = root / ".sync-in-progress"
+            guard.mkdir()
+        except FileExistsError:
+            return {"success": False, "error": "NAS同期が進行中です。再確認してください。"}
+        except (OSError, ValueError) as error:
+            return {"success": False, "offline": True, "error": str(error)}
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            try:
+                guard.rmdir()
+            except OSError as error:
+                _remember_last_error(error)
+    return run
+
+
+def _conflict(remote_id: str | None) -> dict[str, Any]:
+    return {
+        "success": False,
+        "remote_changed": True,
+        "remote_snapshot_id": remote_id,
+        "error": "NAS版が変更されています。再確認してください。",
+    }
 
 
 def _sync_paths() -> tuple[Path, Path, Path]:
@@ -60,6 +120,7 @@ def _read_local_state() -> dict[str, Any]:
 def _write_local_state(payload: dict[str, Any]) -> None:
     allowed_keys = {
         "last_remote_snapshot_id",
+        "local_digest",
         "last_pushed_at",
         "last_pulled_at",
         "last_error",
@@ -77,9 +138,10 @@ def _remember_last_error(error: Exception) -> None:
 
 
 def _remote_snapshot_id(current_path: Path) -> str | None:
-    if not current_path.exists():
+    try:
+        return _snapshot_id(current_path)
+    except FileNotFoundError:
         return None
-    return _snapshot_id(current_path)
 
 
 def _remote_updated_at(current_path: Path) -> str | None:
@@ -89,8 +151,6 @@ def _remote_updated_at(current_path: Path) -> str | None:
 
 
 def _remote_changed(remote_snapshot_id: str | None, state: dict[str, Any]) -> bool:
-    if not remote_snapshot_id:
-        return False
     return remote_snapshot_id != state.get("last_remote_snapshot_id")
 
 
@@ -111,6 +171,7 @@ def sync_status() -> dict[str, Any]:
             "last_pulled_at": None,
             "last_error": None,
             "remote_changed": False,
+            "local_changed": None,
             "local_database_path": str(config.database_path),
             "data_root": None,
             "remote_current_updated_at": None,
@@ -135,6 +196,7 @@ def sync_status() -> dict[str, Any]:
         "last_pulled_at": state.get("last_pulled_at"),
         "last_error": remote_error or state.get("last_error"),
         "remote_changed": _remote_changed(remote_id, state),
+        "local_changed": _local_changed(state),
         "data_root": str(root),
         "local_database_path": str(config.database_path),
     }
@@ -156,22 +218,41 @@ def acquire_workspace() -> dict[str, Any]:
     }
 
 
-def pull_workspace() -> dict[str, Any]:
+@_exclusive_sync
+def pull_workspace(*, expected_remote_snapshot_id: object = UNSPECIFIED) -> dict[str, Any]:
     try:
         _, current_path, _ = _sync_paths()
-        if not current_path.exists():
+        snapshot_id = _remote_snapshot_id(current_path)
+        if expected_remote_snapshot_id is not UNSPECIFIED and expected_remote_snapshot_id != snapshot_id:
+            return _conflict(snapshot_id)
+        if not snapshot_id:
             return {"success": False, "error": "NAS上に共有スナップショットがありません"}
 
-        manifest = inspect_backup(current_path)
-        restore_result = restore_backup_zip(current_path)
-        snapshot_id = _snapshot_id(current_path)
         state = _read_local_state()
+        config = current_app.config["APP_CONFIG"]
+        before = _local_digest()
+
+        def check_before_restore() -> None:
+            if before != _local_digest():
+                raise ValueError("PC版が変更されています。再確認してください。")
+            latest = _remote_snapshot_id(current_path)
+            if snapshot_id != latest:
+                raise _RemoteChanged(latest)
+
+        with tempfile.TemporaryDirectory(dir=config.sync_work_dir) as directory:
+            staged = Path(directory) / CURRENT_NAME
+            safe_copy2(current_path, staged)
+            if _snapshot_id(staged) != snapshot_id:
+                return _conflict(_remote_snapshot_id(current_path))
+            manifest = inspect_backup(staged)
+            restore_result = restore_backup_zip(staged, before_replace=check_before_restore)
         pulled_at = datetime.now().isoformat()
         _write_local_state(
             {
                 **state,
                 "last_remote_snapshot_id": snapshot_id,
                 "last_pulled_at": pulled_at,
+                "local_digest": _local_digest(),
                 "last_error": None,
             }
         )
@@ -186,13 +267,17 @@ def pull_workspace() -> dict[str, Any]:
             "pulled_at": pulled_at,
             "message": "NASから読み込みました。画面を再読み込みします。",
         }
+    except _RemoteChanged as error:
+        return _conflict(error.args[0])
     except Exception as error:
         _remember_last_error(error)
         return {"success": False, "error": str(error)}
 
 
+@_exclusive_sync
 def push_workspace(
     *,
+    expected_remote_snapshot_id: object = UNSPECIFIED,
     force: bool = False,
     release_lock: bool = False,
     reason: str = "nas-sync",
@@ -202,20 +287,21 @@ def push_workspace(
         root, current_path, history_dir = _sync_paths()
         state = _read_local_state()
         remote_id = _remote_snapshot_id(current_path)
+        if expected_remote_snapshot_id is not UNSPECIFIED and expected_remote_snapshot_id != remote_id:
+            return _conflict(remote_id)
         if _remote_changed(remote_id, state) and not force:
-            return {
-                "success": False,
-                "remote_changed": True,
-                "remote_snapshot_id": remote_id,
-                "error": "NAS版が前回読込後に更新されています。",
-            }
+            return _conflict(remote_id)
 
         backup = create_backup_zip(reason=reason, copy_external=False)
-        inspect_backup(backup)
+        manifest = inspect_backup(backup)
+        snapshot_id = _snapshot_id(backup)
         root.mkdir(parents=True, exist_ok=True)
-        if current_path.exists():
+        if remote_id:
             history_dir.mkdir(parents=True, exist_ok=True)
-            safe_copy2(current_path, history_dir / _history_name())
+            history = history_dir / _history_name()
+            safe_copy2(current_path, history)
+            if _snapshot_id(history) != remote_id:
+                raise ValueError("NAS履歴の検証に失敗しました。")
 
         with tempfile.NamedTemporaryFile(
             dir=root, prefix=".current-", suffix=".tmp", delete=False
@@ -223,6 +309,13 @@ def push_workspace(
             temporary_path = Path(temporary.name)
         try:
             safe_copy2(backup, temporary_path)
+            if _snapshot_id(temporary_path) != snapshot_id:
+                raise ValueError("NAS保存前の検証に失敗しました。")
+            if _local_digest() != manifest["database_sha256"]:
+                raise ValueError("PC版が変更されています。再確認してください。")
+            latest = _remote_snapshot_id(current_path)
+            if latest != remote_id:
+                return _conflict(latest)
             safe_replace(temporary_path, current_path)
         finally:
             try:
@@ -230,13 +323,13 @@ def push_workspace(
             except FileBusyError:
                 pass
 
-        snapshot_id = _snapshot_id(current_path)
         pushed_at = datetime.now().isoformat()
         _write_local_state(
             {
                 **state,
                 "last_remote_snapshot_id": snapshot_id,
                 "last_pushed_at": pushed_at,
+                "local_digest": manifest["database_sha256"],
                 "last_error": None,
             }
         )

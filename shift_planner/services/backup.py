@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import zipfile
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +82,8 @@ def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(snapshot, "shift_planner.db")
             archive.write(manifest_path, "manifest.json")
+    if reason in {"before-restore", "nas-sync"}:
+        inspect_backup(output)
     prune_backups()
     if copy_external and config.nas_root:
         try:
@@ -118,7 +121,9 @@ def inspect_backup(path: Path) -> dict[str, Any]:
         return manifest
 
 
-def restore_backup_zip(path: Path) -> dict[str, Any]:
+def restore_backup_zip(
+    path: Path, *, before_replace: Callable[[], None] | None = None
+) -> dict[str, Any]:
     config = current_app.config["APP_CONFIG"]
     manifest = inspect_backup(path)
     with tempfile.TemporaryDirectory(dir=config.sync_work_dir) as temp_dir_name:
@@ -128,6 +133,7 @@ def restore_backup_zip(path: Path) -> dict[str, Any]:
         # Backup pruning may remove an older ZIP from the same day, so extraction
         # must finish before creating the safety backup.
         safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
+        inspect_backup(safety_backup)
         temporary_target = config.database_path.with_name(
             f".{config.database_path.name}.{datetime.now().strftime('%Y%m%d%H%M%S%f')}.restore.tmp"
         )
@@ -141,6 +147,8 @@ def restore_backup_zip(path: Path) -> dict[str, Any]:
                 raise RuntimeError("復元準備中のDBチェックサムがバックアップと一致しません")
             _check_sqlite_integrity(temporary_target)
 
+            if before_replace:
+                before_replace()
             dispose_database()
             database_disposed = True
             for target in _database_sidecar_paths(config.database_path)[1:]:

@@ -1,0 +1,38 @@
+#shift-table-body input[data-shift-field="symbol"] {
+  width: 5rem;
+}
+
+#shift-table-body input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  cursor: pointer;
+}
+
+.staffing-master-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(18rem, 22rem);
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.staffing-master-layout > .master-table-wrap {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+#staffing-group-table-body .is-current > td {
+  background-color: #eff6ff;
+}
+
+#staffing-group-detail [data-group-field] {
+  width: 100%;
+  padding: 0.375rem;
+  border: 1px solid #94a3b8;
+  border-radius: 0.375rem;
+}
+
+@media (max-width: 64rem) {
+  .staffing-master-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

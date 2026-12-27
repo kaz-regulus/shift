@@ -7,11 +7,22 @@
     <div class="flex gap-2">
       <button id="employee-add" type="button" class="button-secondary">職員追加</button>
       <button id="employee-sort-toggle" type="button" class="button-secondary" aria-pressed="false">並べ替え</button>
+      <button type="button" class="button-secondary" id="employee-undo">元に戻す</button>
+      <button type="button" class="button-secondary" id="employee-redo">やり直す</button>
       <button id="employee-reset" type="button" class="button-secondary">全取消</button>
       <button id="employee-save" type="button" class="button-primary">まとめて保存</button>
     </div>
   </div>
 
+  <section class="employee-checks" aria-label="設定チェック">
+    <div class="flex flex-wrap items-center gap-2">
+      <strong>設定チェック</strong>
+      <span id="employee-check-summary" role="status">確認中</span>
+      <button id="employee-check-details" class="button-secondary" type="button" aria-expanded="false" aria-controls="employee-check-list">詳細</button>
+      <button id="employee-check-retry" class="button-secondary" type="button" hidden>再確認</button>
+    </div>
+    <div id="employee-check-list" hidden></div>
+  </section>
   <div class="filter-bar">
     <label>検索<input id="employee-search" type="search" class="field-input" placeholder="氏名"></label>
     <label>所属
@@ -124,7 +135,14 @@
       <h3 id="employee-detail-title">詳細設定</h3>
       <p id="employee-detail-empty" class="text-sm text-slate-600">職員を選択してください。</p>
       <div id="employee-detail-fields" class="space-y-3" hidden>
-        <section class="rounded-md border border-slate-200 p-3">
+        <div id="employee-check-personal" hidden></div>
+        <div class="flex flex-wrap gap-1" role="group" aria-label="詳細の切り替え">
+          <button type="button" class="button-primary" data-employee-tab="0" aria-pressed="true">基本</button>
+          <button type="button" class="button-secondary" data-employee-tab="1" aria-pressed="false">勤務条件</button>
+          <button type="button" class="button-secondary" data-employee-tab="2" aria-pressed="false">禁止</button>
+          <button type="button" class="button-secondary" data-employee-tab="3" aria-pressed="false">既定</button>
+        </div>
+        <section data-employee-pane="0" class="rounded-md border border-slate-200 p-3">
           <h4 class="font-semibold">基本情報</h4>
           <div class="mt-2 grid grid-cols-3 gap-2">
             <label class="col-span-3">氏名<input id="employee-basic-name" type="text" class="field-input"></label>
@@ -137,7 +155,7 @@
           </div>
         </section>
 
-        <section class="rounded-md border border-slate-200 p-3">
+        <section data-employee-pane="1" class="rounded-md border border-slate-200 p-3" hidden>
           <h4 class="font-semibold">勤務条件</h4>
           <div class="mt-2 grid grid-cols-3 gap-2">
             <label>夜勤最小<input id="employee-night-min" type="number" min="0" class="field-input"></label>
@@ -162,7 +180,7 @@
           </div>
         </section>
 
-        <section class="rounded-md border border-slate-200 p-3">
+        <section data-employee-pane="2" class="rounded-md border border-slate-200 p-3" hidden>
           <h4 class="font-semibold">禁止設定</h4>
           <p class="text-xs text-slate-600">所属フロアの標準許可に対して、職員ごとの禁止条件を追加します。</p>
 
@@ -212,7 +230,7 @@
           </div>
         </section>
 
-        <section class="rounded-md border border-slate-200 p-3">
+        <section data-employee-pane="3" class="rounded-md border border-slate-200 p-3" hidden>
           <h4 class="font-semibold">曜日既定</h4>
           <p class="text-xs text-slate-600">対象期間作成時に、曜日ごとの既定希望として反映します。正社員・パートのどちらにも使用できます。空欄は自動入力しません。</p>
           <div id="employee-part-weekly-defaults" class="grid grid-cols-2 gap-2"></div>
@@ -244,7 +262,7 @@
           </div>
         </section>
 
-        <section class="rounded-md border border-slate-200 p-3">
+        <section data-employee-pane="3" class="rounded-md border border-slate-200 p-3" hidden>
           <h4 class="font-semibold">勤務種既定</h4>
           <p class="text-xs text-slate-600">追加した勤務種だけ出勤勤務として配置可能にします。休・有休・明け・欠勤は対象外です。</p>
           <label class="mt-2 block">勤務
@@ -254,7 +272,7 @@
           <div id="employee-allowed-shift-list" class="mt-2 space-y-2"></div>
         </section>
 
-        <section class="rounded-md border border-slate-200 p-3">
+        <section data-employee-pane="0" class="rounded-md border border-slate-200 p-3">
           <h4 class="font-semibold">退職管理</h4>
           <p class="text-xs text-slate-600">退職日を設定すると、退職日より後の対象期間では基本非表示になります。</p>
           <div id="employee-retirement-management" class="mt-2 space-y-2"></div>
