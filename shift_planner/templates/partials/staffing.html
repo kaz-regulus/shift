@@ -65,4 +65,32 @@
     </div>
     <p id="staffing-group-error" class="field-error mt-2 hidden" aria-live="assertive"></p>
   </section>
+  <section id="exceptions" class="panel compact-panel mt-3 min-w-0" aria-labelledby="exceptions-title">
+    <div class="flex flex-wrap items-center gap-3">
+      <h3 id="exceptions-title">日付別例外設定</h3>
+      <span id="ex-period"></span>
+      <button id="ex-select" class="button-secondary">対象期間を選択</button>
+      <span id="ex-dirty" class="status-chip">未保存 0</span>
+      <button id="ex-reset" class="button-secondary" disabled>全取消</button>
+      <button id="ex-save" class="button-primary" disabled>例外を保存</button>
+      <button id="ex-reload" class="button-secondary" hidden>再読込</button>
+    </div>
+    <fieldset id="ex-fields" disabled class="min-w-0">
+      <div class="flex flex-wrap items-end gap-3 mt-3">
+        <label>日付<input id="ex-date" type="date" class="field-input"></label>
+        <label>種別<select id="ex-kind" class="field-input"><option value="shift">勤務区分（人数算入先）</option><option value="group">勤務グループ</option></select></label>
+        <label class="min-w-0 max-w-full">対象<select id="ex-target" class="field-input"></select></label>
+        <label>操作<select id="ex-mode" class="field-input"><option value="change">人数変更</option><option value="off">無効</option></select></label>
+        <label class="w-24">人数<input id="ex-count" type="number" min="1" max="9999" step="1" class="field-input"></label>
+        <button id="ex-add" class="button-secondary">追加</button>
+        <button id="ex-cancel" class="button-secondary" hidden>入力取消</button>
+      </div>
+      <p id="ex-hint" class="mt-2 text-sm" aria-live="polite"></p>
+      <p class="text-sm">新規・変更中の勤務グループは先に保存してください。例外を削除すると通常設定に戻ります。</p>
+      <div class="overflow-x-auto mt-3">
+        <table class="data-table"><thead><tr><th>日付</th><th>種別</th><th>対象</th><th>通常</th><th>変更後</th><th>操作</th></tr></thead><tbody id="ex-list"></tbody></table>
+      </div>
+    </fieldset>
+    <p id="ex-error" role="alert" class="field-error"></p>
+  </section>
 </section>

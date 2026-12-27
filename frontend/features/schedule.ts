@@ -991,6 +991,7 @@ export class ScheduleFeature {
     this.scheduleGrid = null;
     this.selectedScheduleCell = null;
     this.version = null;
+    this.clearStaffingWarnings();
     this.options.onVersionChanged(null);
     this.setVersionActionAvailability(false);
     this.renderScheduleSummaryEmpty();
@@ -1152,6 +1153,7 @@ export class ScheduleFeature {
     } else {
       select.value = "";
       this.version = null;
+      this.clearStaffingWarnings();
       this.options.onVersionChanged(null);
       this.setVersionActionAvailability(false);
       this.renderScheduleSummaryEmpty();
@@ -1168,6 +1170,7 @@ export class ScheduleFeature {
     this.scheduleGrid = null;
     if (!versionId) {
       this.version = null;
+      this.clearStaffingWarnings();
       this.options.onVersionChanged(null);
       this.setVersionActionAvailability(false);
       this.renderScheduleSummaryEmpty();
@@ -1421,8 +1424,27 @@ export class ScheduleFeature {
       </div>`;
   }
 
+  private clearStaffingWarnings(): void {
+    const panel = document.getElementById("staffing-warnings");
+    if (panel) {
+      panel.hidden = true;
+      panel.replaceChildren();
+    }
+  }
+
   private renderWarnings(): void {
-    const warnings = this.version?.warnings || [];
+    const all = this.version?.warnings || [];
+    const fixed = this.version?.staffing_warnings || [];
+    const panel = document.getElementById("staffing-warnings");
+    const warnings = panel && fixed.length
+      ? all.filter(w => w.code !== "FIXED_STAFFING_EXCESS")
+      : all;
+    this.clearStaffingWarnings();
+    if (panel && fixed.length) {
+      panel.hidden = false;
+      panel.innerHTML = "<strong>固定勤務による人数超過</strong><ul>" +
+        fixed.map(w => `<li>${escapeHtml(w.message)}</li>`).join("") + "</ul>";
+    }
     const currentRuleErrors = this.version?.current_rule_errors || [];
     const currentRuleHtml = currentRuleErrors.length
       ? `<div class="mb-3 rounded-md border border-red-300 bg-red-50 px-3 py-2">
@@ -1441,7 +1463,7 @@ export class ScheduleFeature {
               )}</strong> ${escapeHtml(warning.message)}</li>`
           )
           .join("")}</ul>`
-      : "<p>警告はありません。</p>";
+      : fixed.length ? "<p>固定勤務の超過は勤務表の下に表示しています。</p>" : "<p>警告はありません。</p>";
     const review = byId("version-review");
     const alert = byId("condition-alert");
     const changes = this.version?.condition_changes;
@@ -2062,6 +2084,10 @@ export class ScheduleFeature {
       this.clearGenerationJob();
       this.setGenerateRunning(false);
       if (job.status === "succeeded" && job.version) {
+        if (this.version?.id === job.version.id && job.staffing_warnings?.length) {
+          this.version.staffing_warnings = job.staffing_warnings;
+          this.renderWarnings();
+        }
         const relaxationMessage = this.generationRelaxationMessage(job);
         const banOverrideMessage = this.generationBanOverrideMessage(job);
         showMessage(

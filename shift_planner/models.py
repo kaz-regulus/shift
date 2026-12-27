@@ -551,6 +551,26 @@ class StaffingRule(Base, TimestampMixin):
         }
 
 
+class StaffingException(Base):
+    __tablename__ = "staffing_exceptions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    period_id: Mapped[str] = mapped_column(ForeignKey("schedule_periods.id", ondelete="CASCADE"))
+    target_date: Mapped[date] = mapped_column(Date)
+    shift_type_id: Mapped[str | None] = mapped_column(ForeignKey("shift_types.id", ondelete="RESTRICT"))
+    group_rule_id: Mapped[str | None] = mapped_column(
+        ForeignKey("staffing_group_rules.id", ondelete="RESTRICT")
+    )
+    count: Mapped[int | None] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint("(shift_type_id IS NULL) <> (group_rule_id IS NULL)"),
+        CheckConstraint("count IS NULL OR (typeof(count) = 'integer' AND count BETWEEN 1 AND 9999)"),
+        UniqueConstraint("period_id", "target_date", "shift_type_id"),
+        UniqueConstraint("period_id", "target_date", "group_rule_id"),
+    )
+
+
 class StaffingGroupRule(Base, TimestampMixin):
     __tablename__ = "staffing_group_rules"
 

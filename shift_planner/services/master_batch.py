@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from shift_planner.domain import PeriodStatus, RuleScope
 from shift_planner.models import (
+    StaffingException,
     Assignment,
     Employee,
     PeriodEmployeeSetting,
@@ -441,6 +442,17 @@ def apply_staffing_group_rule_batch(
             _detail(row=0, target_id=rule_id, field="id", message="勤務グループIDが重複しています")
         )
     for rule_id in delete_ids:
+        dates = session.scalars(
+            select(StaffingException.target_date)
+            .where(StaffingException.group_rule_id == rule_id)
+            .order_by(StaffingException.target_date)
+        ).all()
+        if dates:
+            details.append(_detail(
+                row=0, target_id=rule_id, field="delete_ids",
+                message="日付別例外設定で使用中です。先に例外を削除してください: "
+                + "、".join(day.isoformat() for day in dates),
+            ))
         if rule_id not in existing:
             details.append(
                 _detail(row=0, target_id=rule_id, field="delete_ids", message="削除対象の勤務グループが見つかりません")

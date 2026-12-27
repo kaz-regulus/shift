@@ -23,6 +23,7 @@ from shift_planner.services.scheduling_context import SchedulingInputError, load
 from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.seed import ensure_system_shift_types
 from shift_planner.services.solver import generate_schedule
+from shift_planner.services.staffing_overrides import schedule_warnings
 from shift_planner.services.restrictions import is_shift_allowed
 from shift_planner.services.request_day_shifts import (
     is_full_time_request_day_allowed_by_default,
@@ -553,6 +554,7 @@ def _absence_staffing_group_relaxation_candidates(
             time_limit_seconds=3,
             request_overrides=request_overrides,
             fixed_assignments=diagnostic_fixed,
+            manual_fixed_assignments=_manual_fixed_assignment_keys(source, diagnostic_fixed),
             preferred_assignments={},
             change_penalty_weight=500,
             holiday_target_overrides=holiday_target_overrides,
@@ -1101,7 +1103,15 @@ def create_edited_version(version_id: str, payload: EditVersionPayload) -> dict[
             )
         else:
             session.add(_copy_assignment(source, version.id))
-    session.commit()
+    session.flush()
+    context.fixed_assignments = {
+        (item.employee_id, item.target_date): item.shift_type_id
+        for item in version.assignments if item.is_manual_fixed
+    }
+    context.manual_fixed_assignments = set(context.fixed_assignments)
+    staffing = schedule_warnings(context)
+    for warning in staffing:
+        session.add(ScheduleWarning(version_id=version.id, **warning))
     errors = validate_version(version.id)
     if errors:
         for message in errors:
@@ -1113,8 +1123,9 @@ def create_edited_version(version_id: str, payload: EditVersionPayload) -> dict[
                     message=message,
                 )
             )
-        session.commit()
-    return {"version": version.to_dict(), "validation_errors": errors}
+    session.commit()
+    return {"version": version.to_dict(), "validation_errors": errors,
+            "staffing_warnings": [warning["details"] for warning in staffing]}
 
 
 def _create_absence_version_legacy(

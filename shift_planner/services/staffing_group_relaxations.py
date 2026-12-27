@@ -27,6 +27,8 @@ def validate_staffing_group_relaxations(
         group = groups.get(key)
         if not group:
             return {}, [], "勤務グループ緩和の対象ルールが見つかりません。"
+        if group.min_count <= 0:
+            return {}, [], "無効な勤務グループは緩和できません。"
         if item.min_count >= group.min_count:
             return {}, [], "勤務グループ緩和は現在の下限人数より小さい値にしてください。"
         member_shifts = [

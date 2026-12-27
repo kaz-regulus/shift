@@ -968,6 +968,36 @@ def get_period(period_id: str) -> Response | tuple[Response, int]:
     )
 
 
+@api.route("/periods/<period_id>/staffing-exceptions", methods=["GET", "PUT"])
+def staffing_exceptions(period_id: str) -> Response | tuple[Response, int]:
+    from shift_planner.services.staffing_exceptions import replace_items, snapshot
+
+    session = get_session()
+    writing = request.method == "PUT"
+    # Serialize the revision check and replacement across SQLite connections.
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE" if writing else "BEGIN")
+    period = session.get(SchedulePeriod, period_id)
+    if period is None:
+        return not_found("対象期間が見つかりません")
+    current = snapshot(session, period)
+    if not writing:
+        return jsonify(current)
+    payload = request.get_json(silent=True)
+    if (not isinstance(payload, dict) or not isinstance(payload.get("items"), list)
+            or not isinstance(payload.get("revision"), str) or not payload["revision"]):
+        return jsonify(error="例外一覧と更新元のrevisionが必要です"), 400
+    if payload["revision"] != current["revision"]:
+        return jsonify(error="例外または通常設定が変更されました。再読込してください"), 409
+    try:
+        replace_items(session, period, payload["items"], current["choices"])
+        result = snapshot(session, period)
+        session.commit()
+    except ValueError as error:
+        session.rollback()
+        return jsonify(error=str(error)), 400
+    return jsonify(items=result["items"], revision=result["revision"])
+
+
 @api.delete("/periods/<period_id>")
 def delete_period(period_id: str) -> Response | tuple[Response, int]:
     from shift_planner.services.backup import create_backup_zip
@@ -1634,6 +1664,9 @@ def get_version(version_id: str) -> Response | tuple[Response, int]:
             **version.to_dict(),
             "assignments": _assignments_with_parent_changes(session, version),
             "warnings": [item.to_dict() for item in version.warnings],
+            "staffing_warnings": [
+                item.details for item in version.warnings if item.code == "FIXED_STAFFING_EXCESS"
+            ],
             "current_rule_errors": errors,
             "condition_changes": changes,
         }

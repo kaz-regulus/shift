@@ -107,6 +107,11 @@ def build_snapshot(data: dict[str, Any]) -> dict[str, Any]:
         )
     for rule, name, day, count, members in data["staffing_groups"]:
         put("groups", (rule, day), f"グループ {name} {day}", count, *sorted(members))
+    group_names = {row[0]: row[1] for row in data["staffing_groups"]}
+    for day, kind, target, count in data.get("staffing_exceptions", ()):
+        label = show(target) if kind == "shift" else group_names.get(target, "対象外グループ")
+        put("staffing_exceptions", (day, kind, target), f"日付別例外 {day} {label}",
+            "無効" if count is None else f"{count}名")
     for section, (title, size) in ROWS.items():
         for row in data[section]:
             keys = tuple(row[: size or len(row)])

@@ -13,28 +13,18 @@ from shift_planner.domain import RequestType, SolverStatus
 from shift_planner.services.period_settings import ensure_period_employee_settings
 from shift_planner.services.search_control import active_search, publish, publish_repair
 from shift_planner.services.precheck import precheck_context, suggestions_from_precheck
-from shift_planner.services.request_day_shifts import (
-    is_full_time_request_day_allowed_by_default,
-)
-from shift_planner.services.restrictions import is_explicit_shift_request, is_shift_allowed
+from shift_planner.services.restrictions import is_shift_allowed
 from shift_planner.services.scheduling_context import (
     SchedulingInputError,
     load_context,
     part_replacement_sources,
 )
-from shift_planner.services.simultaneous_staffing import simultaneous_staffing_summary
+from shift_planner.services.simultaneous_staffing import staffing_candidate, saturated_staffing, simultaneous_staffing_summary
 from shift_planner.services.solver import solve_context
-from shift_planner.services.diagnostic_repairs import PAID_REQUEST, changed_context, staffing_excess_issues, probe_repairs
+from shift_planner.services.diagnostic_repairs import PAID_REQUEST, changed_context, probe_repairs
 from shift_planner.services.validator import validate_assignment_map
 
 DIAGNOSTIC_TIME_LIMIT_SECONDS = 300.0
-REQUEST_REQUIRED_CODES = {
-    "EARLY_REST",
-    "REST_EARLY",
-    "PAID_EARLY",
-    "SHIFT_EARLY_REST",
-    "SHIFT_REST_EARLY",
-}
 
 
 def _candidate_shifts(context: Any, employee_id: str, target_date: date) -> list[str | None]:
@@ -462,7 +452,14 @@ def _part_replacement_diagnostic(
     started: float,
     limit_seconds: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
-    sources = part_replacement_sources(context)
+    sources = [
+        source for source in part_replacement_sources(context)
+        if context.staffing_exceptions.get((
+            source.target_date,
+            context.shifts_by_id[source.replacement_shift_type_id].credited_shift_id()
+            or source.replacement_shift_type_id,
+        ), 1) is not None
+    ]
     if not sources:
         return [], [], [], False
 
@@ -571,7 +568,10 @@ def _staffing_group_summary(
     recommendations: list[dict[str, Any]] = []
     checked_constraints: list[dict[str, Any]] = []
 
+    saturated = saturated_staffing(context)
     for group in context.staffing_groups:
+        if group.min_count <= 0:
+            continue
         candidate_count = 0
         fixed_count = 0
         reason_counts: Counter[str] = Counter()
@@ -597,7 +597,7 @@ def _staffing_group_summary(
             if fixed_shift_id and fixed_shift_id not in group.member_shift_type_ids:
                 reason_counts["別勤務で固定済み"] += 1
                 continue
-            if request_item and request_item.request_type != RequestType.SHIFT:
+            if request_item and request_item.request_type not in {RequestType.SHIFT, RequestType.GENERIC_NIGHT}:
                 reason_counts[f"{_request_label(context, request_item)}希望あり"] += 1
                 continue
             if (
@@ -608,42 +608,13 @@ def _staffing_group_summary(
                 reason_counts["別勤務希望あり"] += 1
                 continue
 
-            can_work_group = False
-            request_only_skipped = False
-            for shift_id in group.member_shift_type_ids:
-                shift = context.shifts_by_id.get(shift_id)
-                if not shift:
-                    continue
-                explicit_shift = explicit_shift_id == shift.id
-                explicit_request = is_explicit_shift_request(request_item, shift.id)
-                if (
-                    (shift.request_only or shift.code in REQUEST_REQUIRED_CODES)
-                    and not explicit_shift
-                    and not is_full_time_request_day_allowed_by_default(
-                        context, employee, shift
-                    )
-                ):
-                    request_only_skipped = True
-                    continue
-                if is_shift_allowed(
-                    context,
-                    employee,
-                    group.target_date,
-                    shift,
-                    phase=5,
-                    request_mode=explicit_shift,
-                    ignore_employee_bans=explicit_request,
-                    ignore_floor_restriction=explicit_request,
-                ):
-                    can_work_group = True
-                    break
-
-            if can_work_group:
+            if any(
+                staffing_candidate(context, employee, group.target_date, context.shifts_by_id[sid], saturated)
+                for sid in group.member_shift_type_ids if sid in context.shifts_by_id
+            ):
                 candidate_count += 1
-            elif request_only_skipped:
-                reason_counts["希望時のみ勤務は明示希望なし"] += 1
             else:
-                reason_counts["勤務禁止・所属外・資格条件"] += 1
+                reason_counts["勤務条件・資格・必要人数上限"] += 1
 
         excluded_reasons = [
             {"reason": reason, "count": count}
@@ -710,10 +681,12 @@ def _group_relaxation_diagnostic(
     started: float,
     limit_seconds: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, list[dict[str, Any]]]:
-    if not context.staffing_groups or _remaining_seconds(started, limit_seconds) <= 3:
+    if not any(group.min_count > 0 for group in context.staffing_groups) or _remaining_seconds(started, limit_seconds) <= 3:
         return [], [], False, []
 
-    no_group_context = replace(context, staffing_groups=[])
+    no_group_context = replace(
+        context, staffing_groups=[replace(group, min_count=0) for group in context.staffing_groups]
+    )
     if _run_probe(no_group_context, started=started, limit_seconds=limit_seconds, seconds=10):
         relaxation_candidates, candidate_timed_out = _single_group_relaxation_candidates(
             context,
@@ -964,33 +937,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
     structural_recommendations = [*simultaneous_recommendations, *structural_recommendations]
     checked_constraints = [*simultaneous_checked, *checked_constraints]
 
-    excess_issues = staffing_excess_issues(context)
-    publish(diagnostic_issues=[*excess_issues, *_precheck_diagnostic_issues(precheck["issues"]), *structural_issues])
-    if excess_issues:
-        repairs, stats, timed_out = probe_repairs(
-            context, excess_issues, started=started, limit=limit_seconds,
-        )
-        additional_issues = []
-        if stats.get("excess_only_infeasible_probes"):
-            additional_issues.append({
-                "code": "CONFLICT_REMAINS_AFTER_EXCESS_REPAIR", "category": "強い候補",
-                "severity": "ERROR", "confidence": "MEDIUM",
-                "title": "人数超過の見直しだけでは解決しない条件もあります",
-                "message": f"人数超過分の希望だけを外した試行{stats['excess_only_infeasible_probes']}通りは生成不能でした。",
-                "suggestion": "検証済み修正案がある場合は、記載した有休変更・有休目標補正を含む全変更を確認してください。単独原因は断定していません。",
-            })
-        return {
-            "status": "DIAGNOSED", "suggestions": repairs, "repair_options": repairs,
-            "diagnostic_stats": stats, "precheck_issues": precheck["issues"],
-            "warnings": precheck["warnings"], "constraint_issues": precheck["constraint_issues"],
-            "ban_overrides": precheck["ban_overrides"],
-            "diagnostic_issues": [*excess_issues, *_precheck_diagnostic_issues(precheck["issues"]), *structural_issues, *additional_issues],
-            "recommendations": [{"title": "人数超過の見直し（全体の生成成功は未保証）", "message": i["suggestion"]} for i in excess_issues],
-            "checked_constraints": checked_constraints, "relaxation_candidates": [],
-            "timed_out": timed_out, "elapsed_seconds": round(time.monotonic()-started, 3),
-            "message": "固定人数の超過を検出しました。修正案は全体の生成と独立検証を確認したものだけ表示します。",
-        }
-
+    publish(diagnostic_issues=[*_precheck_diagnostic_issues(precheck["issues"]), *structural_issues])
     if precheck["issues"] or simultaneous_issues:
         legacy_suggestions = suggestions_from_precheck(precheck["issues"])
         recommendations = _precheck_recommendations(precheck["issues"])
@@ -1065,7 +1012,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
     if request_issues:
         publish(diagnostic_issues=[*structural_issues, *request_issues])
         paid_repairs, paid_stats, _ = probe_repairs(
-            context, [], started=started, limit=min(limit_seconds, 180.0),
+            context, started=started, limit=min(limit_seconds, 180.0),
         )
         conflict_keys = {
             (str(item["employee_id"]), date.fromisoformat(str(item["target_date"])))

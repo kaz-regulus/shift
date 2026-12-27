@@ -856,6 +856,10 @@ export class StaffingFeature {
     this.resetNewGroupForm();
   }
 
+  public hasPending(): boolean {
+    return Boolean(this.groupStore?.dirty || this.hasPendingNewGroupForm());
+  }
+
   public async savePending(): Promise<boolean> {
     return await this.saveGroups();
   }
@@ -912,7 +916,7 @@ export class StaffingFeature {
           body: JSON.stringify({ items: payloadItems })
         }
       );
-      this.options.onGroupRulesSaved(result.items);
+      await this.options.onGroupRulesSaved(result.items);
       this.resetGroupStore(result.items);
       showMessage("勤務グループ人数ルールを保存しました。");
       return true;

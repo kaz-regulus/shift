@@ -1,4 +1,3 @@
-from datetime import date
 from dataclasses import replace
 from types import SimpleNamespace
 import time
@@ -7,7 +6,8 @@ from shift_planner.db import get_session
 from shift_planner.domain import EmploymentType, Floor, RequestType, SolverStatus
 from shift_planner.models import Employee, ShiftType, ShiftRequest, SchedulePeriod, PeriodEmployeeSetting
 from shift_planner.services.scheduling_context import load_context
-from shift_planner.services.diagnostic_repairs import staffing_excess_issues, changed_context, probe_repairs, PAID_REQUEST
+from shift_planner.services.diagnostic_repairs import changed_context, probe_repairs, PAID_REQUEST
+from shift_planner.services.precheck import precheck_context
 
 
 def test_excess_and_paid_repair_are_verified_without_mutation(app, client, simple_period):
@@ -33,17 +33,18 @@ def test_excess_and_paid_repair_are_verified_without_mutation(app, client, simpl
                                  target_date=period.start_date, request_type=RequestType.OFF, source="UI"))
         session.commit()
         context = load_context(session, period.id)
-        issues = staffing_excess_issues(context)
+        issues = [w for w in precheck_context(context)["warnings"] if w["code"] == "FIXED_STAFFING_EXCESS"]
         assert len(issues) == 1
+        assert issues[0]["severity"] == "WARNING"
         assert issues[0]["fixed_count"] == 2
         assert issues[0]["required_count"] == 1
-        repairs, stats, _ = probe_repairs(context, issues, started=time.monotonic(), limit=20)
+        assert len(issues[0]["employees"]) == 2
+        repairs, stats, _ = probe_repairs(context, started=time.monotonic(), limit=20)
         assert repairs
-        assert all(len(option["changes"]) == 2 for option in repairs)
+        assert [change["employee_id"] for change in repairs[0]["changes"]] == [third.id]
         assert all(option["validation_errors"] == [] for option in repairs)
         assert repairs[0]["paid_leave_adjustments"][0]["to_units"] == 2
-        assert stats["single_probes"] == 2
-        assert stats["excess_only_infeasible_probes"] == 2
+        assert stats["single_probes"] == 1
         assert context.settings[third.id].paid_leave_target_units == 0
         assert context.requests[(third.id, period.start_date)].request_type == RequestType.OFF
         assert not session.dirty
@@ -51,18 +52,32 @@ def test_excess_and_paid_repair_are_verified_without_mutation(app, client, simpl
         response = client.post(f"/api/periods/{period.id}/diagnose")
         assert response.status_code == 200
         payload = response.get_json()
-        assert payload["repair_options"]
-        assert {i["code"] for i in payload["diagnostic_issues"]} >= {
-            "FIXED_STAFFING_EXCESS",
-        }
+        assert any(w["code"] == "FIXED_STAFFING_EXCESS" for w in payload["warnings"])
+        assert all(i["code"] != "FIXED_STAFFING_EXCESS" for i in payload["diagnostic_issues"])
         after = "\n".join(session.connection().connection.driver_connection.iterdump())
         assert before == after
-        key = employees[0].id, period.start_date
-        context.requests[key].source = "PART_DEFAULT"
-        rows = staffing_excess_issues(context)[0]["request_conflicts"]
-        assert not next(row for row in rows if row["employee_id"] == employees[0].id)["editable"]
         employees[0].excluded_from_staffing_count = True
-        assert staffing_excess_issues(context) == []
+        assert all(w["code"] != "FIXED_STAFFING_EXCESS" for w in precheck_context(context)["warnings"])
+
+
+def test_fixed_excess_alone_needs_no_repair(app, client, simple_period):
+    with app.app_context():
+        session = get_session()
+        period = session.get(SchedulePeriod, simple_period)
+        period.end_date = period.start_date
+        day = session.query(ShiftType).filter_by(code="3_DAY").one()
+        for setting in session.query(PeriodEmployeeSetting).all():
+            setting.holiday_target_units = 0
+            session.add(ShiftRequest(
+                period_id=period.id, employee_id=setting.employee_id, target_date=period.start_date,
+                request_type=RequestType.SHIFT, shift_type_id=day.id, source="EXCEL",
+            ))
+        session.commit()
+        payload = client.post(f"/api/periods/{period.id}/diagnose").get_json()
+        assert payload["status"] == "FEASIBLE"
+        assert payload["diagnostic_issues"] == []
+        assert payload["repair_options"] == []
+        assert any(w["code"] == "FIXED_STAFFING_EXCESS" for w in payload["warnings"])
 
 
 def test_paid_preview_never_lowers_existing_target(app, simple_period):
@@ -95,10 +110,10 @@ def test_repair_rejected_when_independent_validation_fails(app, simple_period, m
             status=SolverStatus.SUCCESS, assignments={}, extra_early=set(),
         ))
         monkeypatch.setattr(diagnostic_repairs, "validate_assignment_map", lambda *_args: (["検証エラー"], []))
-        repairs, stats, _ = probe_repairs(context, [], started=time.monotonic(), limit=20)
+        repairs, stats, _ = probe_repairs(context, started=time.monotonic(), limit=20)
         assert repairs == []
         assert stats["single_probes"] == 1
-        repairs, stats, timed_out = probe_repairs(context, [], started=time.monotonic()-30, limit=20)
+        repairs, stats, timed_out = probe_repairs(context, started=time.monotonic()-30, limit=20)
         assert repairs == [] and timed_out
         assert stats["single_probes"] == 0
 

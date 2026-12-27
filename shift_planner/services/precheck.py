@@ -23,9 +23,9 @@ from shift_planner.services.half_day_policy import (
 )
 from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.period_settings import ensure_period_employee_settings
-from shift_planner.services.request_day_shifts import (
-    is_full_time_request_day_allowed_by_default,
-)
+from shift_planner.services.simultaneous_staffing import saturated_staffing, staffing_candidate
+from shift_planner.services.solver import staffing_count_bounds
+from shift_planner.services.staffing_overrides import staffing_warnings
 from shift_planner.services.restrictions import (
     is_explicit_shift_request,
     is_sequence_banned,
@@ -593,7 +593,7 @@ def requested_work_streak_issues(context: SchedulingContext) -> list[dict[str, A
 
 def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any]]]:
     issues: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
+    warnings = staffing_warnings(context)
     request_issues, ban_overrides = requested_shift_constraint_issues(context)
     issues.extend(request_issues)
     issues.extend(night_request_chain_issues(context))
@@ -781,13 +781,24 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
             }
         )
 
+    bounds = staffing_count_bounds(context)
+    saturated = saturated_staffing(context, bounds)
     required_nights = sum(
         count
-        for (_target_date, shift_id), count in context.staffing.items()
+        for (_, shift_id), (count, _) in bounds.items()
         if context.shifts_by_id[shift_id].category == ShiftCategory.NIGHT
     )
+    requested_nights: dict[str, int] = defaultdict(int)
+    for (employee_id, _), request in context.requests.items():
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if request.request_type == RequestType.GENERIC_NIGHT or (
+            shift and shift.category == ShiftCategory.NIGHT
+        ):
+            requested_nights[employee_id] += 1
     night_max_total = sum(
-        employee.night_max for employee in context.employees if employee.can_work_night
+        max(employee.night_max, requested_nights[employee.id])
+        for employee in context.employees
+        if employee.can_work_night and not employee.excluded_from_staffing_count
     )
     if required_nights and night_max_total < required_nights:
         issues.append(
@@ -828,9 +839,9 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
         candidate_count = sum(
             1
             for employee in context.employees
-            if employee.is_available(target_date)
+            if not employee.excluded_from_staffing_count
             and employee_can_cover_part_replacement(employee, requirement.marker)
-            and is_shift_allowed(context, employee, target_date, shift, phase=5)
+            and staffing_candidate(context, employee, target_date, shift, saturated)
         )
         if candidate_count < required_count:
             warnings.append(
@@ -848,54 +859,17 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 }
             )
 
-    request_required_codes = {
-        "EARLY_REST",
-        "REST_EARLY",
-        "PAID_EARLY",
-        "SHIFT_EARLY_REST",
-        "SHIFT_REST_EARLY",
-    }
     for group in context.staffing_groups:
-        candidate_count = 0
-        for employee in context.employees:
-            if not employee.is_available(group.target_date):
-                continue
-            can_work_group = False
-            request = context.requests.get((employee.id, group.target_date))
-            fixed_shift_id = context.fixed_assignments.get((employee.id, group.target_date))
-            for shift_id in group.member_shift_type_ids:
-                shift = shifts_by_id[shift_id]
-                explicit_shift = (
-                    fixed_shift_id == shift.id
-                    or (
-                        request is not None
-                        and request.request_type == RequestType.SHIFT
-                        and request.shift_type_id == shift.id
-                    )
-                )
-                explicit_request = is_explicit_shift_request(request, shift.id)
-                if (
-                    (shift.request_only or shift.code in request_required_codes)
-                    and not explicit_shift
-                    and not is_full_time_request_day_allowed_by_default(
-                        context, employee, shift
-                    )
-                ):
-                    continue
-                if is_shift_allowed(
-                    context,
-                    employee,
-                    group.target_date,
-                    shift,
-                    phase=5,
-                    request_mode=explicit_shift,
-                    ignore_employee_bans=explicit_request,
-                    ignore_floor_restriction=explicit_request,
-                ):
-                    can_work_group = True
-                    break
-            if can_work_group:
-                candidate_count += 1
+        if group.min_count <= 0:
+            continue
+        candidate_count = sum(
+            any(
+                staffing_candidate(context, employee, group.target_date, shifts_by_id[sid], saturated)
+                for sid in group.member_shift_type_ids
+            )
+            for employee in context.employees
+            if not employee.excluded_from_staffing_count
+        )
         if candidate_count < group.min_count:
             warnings.append(
                 {

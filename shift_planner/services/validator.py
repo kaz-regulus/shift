@@ -32,11 +32,12 @@ from shift_planner.services.scheduling_context import (
     employee_can_cover_part_replacement,
     load_context,
     part_replacement_additions,
-    part_replacement_requirements,
+    part_replacement_sources,
     protected_non_work_shift_ids_by_date,
     start_post_night_requests,
 )
 from shift_planner.services.shift_helpers import is_extra_early_shift
+from shift_planner.services.staffing_overrides import fixed_staffing, schedule_warnings
 
 
 def _group_credited_shift_ids_by_date(context: Any) -> dict[date, set[str]]:
@@ -201,6 +202,8 @@ def validate_assignment_map(
 
         for target_date, shift_id in employee_assignments.items():
             shift = shifts[shift_id]
+            if shift.is_night_leader and target_date in context.external_leaders:
+                errors.append(f"{employee.name} {target_date} {shift.symbol}：外部夜勤リーダーと重複しています")
             request_item = context.requests.get((employee.id, target_date))
             explicit_request = is_explicit_shift_request(request_item, shift_id)
             pattern = context.part_patterns.get((employee.id, target_date.weekday()))
@@ -471,12 +474,48 @@ def validate_assignment_map(
                     ):
                         errors.append(f"{employee.name}の明け出勤後が公休ではありません")
 
+    warnings.extend(schedule_warnings(context))
+    fixed = fixed_staffing(context)
+    exceptions = context.staffing_exceptions
+    for key in context.manual_fixed_assignments:
+        if key in context.fixed_assignments and assignments.get(key) != context.fixed_assignments[key]:
+            employee_id, target_date = key
+            employee = employees_by_id.get(employee_id)
+            errors.append(
+                f"{employee.name if employee else employee_id} {target_date.isoformat()}: "
+                "手動固定が反映されていません"
+            )
+
     actual_staffing: dict[tuple[date, str], int] = defaultdict(int)
     for (employee_id, target_date), shift_id in assignments.items():
         employee = employees_by_id.get(employee_id)
-        if employee and employee.excluded_from_staffing_count:
-            continue
         credited_id = shifts[shift_id].credited_shift_id()
+        key = (employee_id, target_date)
+        if exceptions.get((target_date, credited_id or shift_id), 0) is None:
+            request = context.requests.get(key)
+            pattern = context.part_patterns.get((employee_id, target_date.weekday()))
+            manual = (
+                key in context.manual_fixed_assignments
+                and context.fixed_assignments.get(key) == shift_id
+            )
+            default = (
+                request is None and employee is not None
+                and employee.employment_type == EmploymentType.PART_TIME
+                and key not in context.part_default_suppressions
+                and pattern is not None and pattern.shift_type_id == shift_id
+            )
+            requested = (
+                request is not None and request.request_type == RequestType.SHIFT
+                and request.shift_type_id == shift_id
+                and request.source in {"UI", "EXCEL", "PART_DEFAULT", "WEEKLY_DEFAULT"}
+            )
+            if not (manual or default or requested):
+                errors.append(
+                    f"{target_date.isoformat()} {employee.name if employee else employee_id}: "
+                    f"無効な勤務区分「{shifts[shift_id].symbol}」が自動配置されています"
+                )
+        if not employee or employee.excluded_from_staffing_count:
+            continue
         if credited_id:
             actual_staffing[(target_date, credited_id)] += 1
     replacement_additions = part_replacement_additions(context)
@@ -495,14 +534,16 @@ def validate_assignment_map(
     }
     for target_date in context.dates:
         for shift_id in credited_shift_ids:
-            explicit_exact_rule = (target_date, shift_id) in context.staffing
-            required = context.staffing.get((target_date, shift_id), 0)
-            required += replacement_additions.get((target_date, shift_id), 0)
-            required = max(
-                required,
-                request_only_minimums.get((target_date, shift_id), 0),
-            )
-            actual = actual_staffing.get((target_date, shift_id), 0)
+            staffing_key = (target_date, shift_id)
+            explicit_exact_rule = staffing_key in context.staffing or staffing_key in exceptions
+            if staffing_key in exceptions:
+                required = exceptions[staffing_key] or 0
+            else:
+                required = context.staffing.get(staffing_key, 0)
+                required += replacement_additions.get(staffing_key, 0)
+                if not explicit_exact_rule:
+                    required = max(required, request_only_minimums.get(staffing_key, 0))
+            actual = actual_staffing.get(staffing_key, 0)
             if not explicit_exact_rule and (
                 shift_id in group_credited_shift_ids.get(target_date, set())
                 or shift_id in flexible_credited_shift_ids
@@ -513,29 +554,40 @@ def validate_assignment_map(
                         f"{required}名以上必要ですが、実配置は{actual}名です"
                     )
                 continue
+            required = max(required, len(fixed.get(staffing_key, {})))
             if actual != required:
                 errors.append(
                     f"{target_date.isoformat()}の勤務区分{shift_id}が必要"
                     f"{required}名、実配置{actual}名です"
                 )
 
-    for requirement in part_replacement_requirements(context):
-        actual = sum(
-            target_date == requirement.target_date
-            and shift_id == requirement.shift_type_id
-            and employee_can_cover_part_replacement(
-                employees_by_id[employee_id],
-                requirement.marker,
-            )
-            for (employee_id, target_date), shift_id in assignments.items()
-            if employee_id in employees_by_id
-            and not employees_by_id[employee_id].excluded_from_staffing_count
-        )
-        if actual < requirement.required_count:
+    missing: dict[tuple[date, str], set[str]] = defaultdict(set)
+    for source in part_replacement_sources(context):
+        missing[(source.target_date, source.replacement_shift_type_id)].add(source.marker)
+    for (target_date, relief_id), markers in missing.items():
+        credited_id = shifts[relief_id].credited_shift_id() or relief_id
+        count = exceptions.get((target_date, credited_id), len(markers))
+        if count is None:
+            continue
+        candidates = [
+            employee for employee in context.employees
+            if not employee.excluded_from_staffing_count
+            and assignments.get((employee.id, target_date)) == relief_id
+        ]
+        # 1名指定だけは両階のどちらかを補充すればよい。
+        slots = [markers] if count == 1 else [{marker} for marker in sorted(markers)]
+        eligible = [
+            {employee.id for employee in candidates
+             if any(employee_can_cover_part_replacement(employee, marker) for marker in slot)}
+            for slot in slots
+        ]
+        # 共通職員1名を両階の枠に二重計上しない。
+        covered = min(sum(bool(ids) for ids in eligible), len(set().union(*eligible)))
+        if covered < len(slots):
             errors.append(
-                f"{requirement.target_date.isoformat()}の③/④不在に対する遅F補充は"
-                f"{requirement.required_count}名必要ですが、該当階＋共通職員の配置は"
-                f"{actual}名です"
+                f"{target_date.isoformat()}の③/④不在に対する遅F補充は"
+                f"{len(slots)}名必要ですが、該当階＋共通職員の配置は"
+                f"{covered}名です。必要人数・職員の所属階を確認してください"
             )
 
     for group in context.staffing_groups:
@@ -609,6 +661,13 @@ def review_version(version: ScheduleVersion) -> tuple[list[str], list[dict[str, 
     except SchedulingInputError as error:
         return error.messages, compare_conditions(version.condition_snapshot, error.condition_snapshot)
     changes = compare_conditions(version.condition_snapshot, context.condition_snapshot)
+    # 局所再生成の一時固定も source=FIXED になるため、保存された手動固定のみ復元する。
+    context.fixed_assignments = {
+        (item.employee_id, item.target_date): item.shift_type_id
+        for item in version.assignments
+        if item.is_manual_fixed
+    }
+    context.manual_fixed_assignments = set(context.fixed_assignments)
     employees = {item.id for item in context.employees}
     shifts = context.shifts_by_id
     invalid = [

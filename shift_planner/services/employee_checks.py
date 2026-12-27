@@ -18,6 +18,7 @@ from shift_planner.services.scheduling_context import (
     part_replacement_requirements,
 )
 from shift_planner.services.shift_helpers import is_extra_early_shift
+from shift_planner.services.simultaneous_staffing import saturated_staffing, staffing_candidate
 from shift_planner.services.solver import _eligible_shift, staffing_count_bounds
 
 
@@ -111,6 +112,8 @@ def _individual_checks(session):
             continue
         allowed = {x.shift_type_id for x in e.shift_allow_list}
         ctx = SimpleNamespace(
+            external_leaders=set(),
+            staffing_exceptions={},
             shift_allow_lists_by_employee={e.id: allowed},
             shift_bans={(e.id, x.shift_type_id) for x in e.shift_bans},
             category_bans={(e.id, x.category) for x in e.shift_category_bans},
@@ -206,7 +209,7 @@ def _staffing(ctx):
     shifts = ctx.shifts_by_id
     candidates = defaultdict(set)
     credited = defaultdict(set)
-    fixed = defaultdict(set)
+    saturated = saturated_staffing(ctx, bounds)
     night_capacity = 0
     for e in ctx.employees:
         requested_nights = 0
@@ -226,7 +229,7 @@ def _staffing(ctx):
             for s in options:
                 if generic and s.category != ShiftCategory.NIGHT:
                     continue
-                if not _eligible_shift(ctx, e, d, s, 5, {}):
+                if not staffing_candidate(ctx, e, d, s, saturated):
                     continue
                 if s.category == ShiftCategory.NIGHT:
                     night = True
@@ -237,8 +240,6 @@ def _staffing(ctx):
                 candidates[d, s.id].add(e.id)
                 if credit := s.credited_shift_id():
                     credited[d, credit].add(e.id)
-                    if req and not generic:
-                        fixed[d, credit].add(e.id)
             if generic and not night:
                 yield _item(
                     "GENERIC_NIGHT_UNAVAILABLE",
@@ -264,7 +265,7 @@ def _staffing(ctx):
             night_capacity += min(night_days, max(e.night_max, requested_nights))
 
     required_nights = 0
-    for (d, sid), (required, exact) in bounds.items():
+    for (d, sid), (required, _) in bounds.items():
         s = shifts[sid]
         field = "excluded-from-staffing-count"
         if s.category == ShiftCategory.NIGHT:
@@ -279,16 +280,6 @@ def _staffing(ctx):
             d.isoformat(),
             sid,
         )
-        excess = len(fixed[d, sid]) - required
-        if exact and excess > 0:
-            yield _item(
-                "STAFFING_REQUEST_EXCESS",
-                field,
-                f"{s.symbol}の希望が必要人数{required}名を{excess}名超えます。希望と算入設定を確認してください。",
-                day=d.isoformat(),
-                subject=sid,
-                shortage=excess,
-            )
     yield from _capacity(
         "NIGHT_MAX_TOTAL_SHORTAGE",
         "night-max",
@@ -298,6 +289,8 @@ def _staffing(ctx):
         subject="night",
     )
     for group in ctx.staffing_groups:
+        if group.min_count <= 0:
+            continue
         ids = set().union(
             *(candidates[group.target_date, sid] for sid in group.member_shift_type_ids)
         )

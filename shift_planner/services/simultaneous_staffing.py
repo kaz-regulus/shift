@@ -15,6 +15,40 @@ from shift_planner.services.solver import (
 )
 
 
+def saturated_staffing(context: SchedulingContext, bounds=None) -> dict[tuple[date, str], set[str]]:
+    """完全一致の枠が埋まった日と、引き続き算入できる固定職員を返す。"""
+    from shift_planner.services.staffing_overrides import fixed_staffing
+
+    fixed = fixed_staffing(context)
+    if bounds is None:
+        bounds = staffing_count_bounds(context)
+    return {
+        key: set(fixed.get(key, {})) for key, (required, exact) in bounds.items()
+        if exact and len(fixed.get(key, {})) >= required
+    }
+
+
+def staffing_candidate(context, employee, day, shift, saturated):
+    if not employee.is_available(day):
+        return False
+    key = employee.id, day
+    fixed = context.fixed_assignments.get(key)
+    if fixed and fixed != shift.id:
+        return False
+    request = context.requests.get(key)
+    if request and request.request_type == RequestType.SHIFT:
+        if request.shift_type_id != shift.id:
+            return False
+    elif request and (
+        request.request_type != RequestType.GENERIC_NIGHT or shift.category != ShiftCategory.NIGHT
+    ):
+        return False
+    reserved = saturated.get((day, shift.credited_shift_id()))
+    if not employee.excluded_from_staffing_count and reserved is not None and employee.id not in reserved:
+        return False
+    return _eligible_shift(context, employee, day, shift, 5, {})
+
+
 def _employee_domains(
     context: SchedulingContext, employee: Employee,
 ) -> tuple[dict[date, set[str]], dict[date, dict[str, str]]]:

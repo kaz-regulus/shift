@@ -35,6 +35,7 @@ from shift_planner.models import (
     ShiftRequest,
     ShiftType,
     StaffingGroupRule,
+    StaffingException,
     StaffingGroupRuleMember,
     StaffingRule,
 )
@@ -53,6 +54,57 @@ from shift_planner.services.solver import (
     solve_context,
 )
 from shift_planner.services.validator import validate_assignment_map, validate_version
+
+
+def test_daily_staffing_exceptions(app: Flask, simple_period: str) -> None:
+    with app.app_context():
+        session = get_session()
+        base = load_context(session, simple_period)
+        shift = base.shifts_by_code["3_DAY"]
+        first, second, third = base.dates[:3]
+        group = StaffingGroupRule(name="日勤", scope=RuleScope.STANDARD, min_count=2, active=True)
+        group.members = [StaffingGroupRuleMember(shift_type_id=shift.id)]
+        session.add(group)
+        session.flush()
+        for day, count in [(second, None), (third, 2)]:
+            session.add(StaffingException(period_id=simple_period, target_date=day,
+                                          shift_type_id=shift.id, count=count))
+        for day, count in [(first, 1), (second, None)]:
+            session.add(StaffingException(period_id=simple_period, target_date=day,
+                                          group_rule_id=group.id, count=count))
+        session.commit()
+        context = load_context(session, simple_period, staffing_group_relaxations={
+            (group.id, second): 1,
+            **{(group.id, day): 1 for day in base.dates[3:]},
+        })
+        counts = {g.target_date: g.min_count for g in context.staffing_groups if g.rule_id == group.id}
+        assert [counts[d] for d in (first, second, third)] == [1, 0, 2]
+        assert context.staffing_exceptions == {(second, shift.id): None, (third, shift.id): 2}
+        result = solve_context(context, phase=1, time_limit_seconds=10, optimize=False)
+        assert result.assignments, result.message
+        assert [
+            sum(result.assignments[e.id, day] == shift.id for e in context.employees)
+            for day in context.dates[:4]
+        ] == [1, 0, 2, 1]
+        assert validate_assignment_map(context, result.assignments)[0] == []
+        employee = context.employees[0]
+        employee.excluded_from_staffing_count = True
+        assert not _eligible_shift(context, employee, second, shift, 1, {})
+
+
+def test_fixed_overflow_bounds(app: Flask, simple_period: str) -> None:
+    with app.app_context():
+        context = load_context(get_session(), simple_period)
+        day = context.dates[0]
+        shift_id = context.shifts_by_code["3_DAY"].id
+        for employee in context.employees:
+            context.fixed_assignments[employee.id, day] = shift_id
+            context.manual_fixed_assignments.add((employee.id, day))
+        for required in (1, None):
+            context.staffing_exceptions[day, shift_id] = required
+            raw = solver_service.staffing_count_bounds(context, include_fixed=False)
+            assert raw[day, shift_id] == (required or 0, True)
+            assert solver_service.staffing_count_bounds(context)[day, shift_id] == (2, True)
 
 
 def test_solver_exact_staffing_and_holiday(app: Flask, simple_period: str) -> None:
@@ -1658,6 +1710,20 @@ def test_common_relief_late_counts_both_floor_absences(
             (target, "3", common_relief.id, 1),
             (target, "4", common_relief.id, 1),
         }
+        for count, markers in [(1, ["34"]), (2, ["3", "4"]), (None, [])]:
+            key = target, common_relief.id
+            context.staffing_exceptions[key] = count
+            assert [r.marker for r in part_replacement_requirements(context)] == markers
+            assert key not in part_replacement_additions(context)
+            assert solver_service.staffing_count_bounds(context)[key] == (count or 0, True)
+
+        context.staffing_exceptions[key] = 1
+        full_time = [e for e in context.employees if e.employment_type == EmploymentType.FULL_TIME]
+        context.settings[full_time[0].id].holiday_target_units -= 2
+        result = solve_context(context, phase=1, time_limit_seconds=10, optimize=False)
+        assert result.assignments, result.message
+        assert sum(result.assignments[e.id, target] == common_relief.id for e in full_time) == 1
+        assert validate_assignment_map(context, result.assignments)[0] == []
 
 
 def test_part_weekly_default_without_absence_does_not_generate_relief_late(
@@ -2014,6 +2080,7 @@ def test_unruled_counted_shift_is_still_zero_when_not_marked_flexible(
             simple_period,
             time_limit_seconds=20,
             fixed_assignments={(employee.id, target_date): blocked.id},
+            manual_fixed_assignments=set(),
             save=False,
         )
 
@@ -2021,6 +2088,20 @@ def test_unruled_counted_shift_is_still_zero_when_not_marked_flexible(
             SolverStatus.SUCCESS.value,
             SolverStatus.FEASIBLE_TIMEOUT.value,
         }
+
+
+        manual = generate_schedule(
+            simple_period,
+            time_limit_seconds=20,
+            fixed_assignments={(employee.id, target_date): blocked.id},
+            manual_fixed_assignments={(employee.id, target_date)},
+            save=False,
+        )
+        assert manual["assignments"][employee.id, target_date] == blocked.id
+        context = load_context(
+            session, simple_period, fixed_assignments={(employee.id, target_date): blocked.id}
+        )
+        assert validate_assignment_map(context, manual["assignments"])[0] == []
 
 
 def test_validator_rejects_unrequested_request_only_shift(

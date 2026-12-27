@@ -7,6 +7,10 @@ from types import SimpleNamespace
 
 from shift_planner.domain import RequestType, SolverStatus
 from shift_planner.services import diagnostics
+from shift_planner.db import get_session
+from shift_planner.services.employee_checks import _staffing
+from shift_planner.services.scheduling_context import load_context
+from shift_planner.services.staffing_group_relaxations import validate_staffing_group_relaxations
 
 
 @dataclass
@@ -32,6 +36,36 @@ class FakeRequestContext:
     shifts_by_id: dict[str, object]
 
 
+def test_disabled_shift_and_group_diagnostics(app, simple_period):
+    with app.app_context():
+        ctx = load_context(get_session(), simple_period)
+        day = ctx.dates[0]
+        sid = ctx.shifts_by_code["3_DAY"].id
+        group = FakeGroup("rule", "日勤", day, 2, (sid,))
+        ctx.staffing_groups[:] = [group]
+        ctx.staffing_exceptions[day, sid] = None
+        code = "STAFFING_GROUP_CANDIDATE_SHORTAGE"
+        assert any(row["code"] == code for row in diagnostics.precheck_context(ctx)["warnings"])
+        assert any(row["code"] == code for row in _staffing(ctx))
+        assert diagnostics._staffing_group_summary(ctx)[0][0]["candidate_count"] == 0
+
+        ctx.requests[ctx.employees[0].id, day] = SimpleNamespace(
+            request_type=RequestType.SHIFT, shift_type_id=sid, source="UI",
+        )
+        shortage = diagnostics._staffing_group_summary(ctx)[0][0]
+        assert shortage["candidate_count"] == shortage["fixed_count"] == 1
+        assert next(row for row in _staffing(ctx) if row["code"] == code)["shortage"] == 1
+
+        item = SimpleNamespace(rule_id=group.rule_id, target_date=day, min_count=1)
+        _, metadata, error = validate_staffing_group_relaxations(ctx, [item])
+        assert not error and metadata[0]["original_min_count"] == 2
+        group.min_count = 0
+        item.min_count = 0
+        assert validate_staffing_group_relaxations(ctx, [item])[2]
+        assert diagnostics._staffing_group_summary(ctx) == ([], [], [])
+        assert not any(row["code"] == code for row in _staffing(ctx))
+
+
 def test_group_relaxation_diagnostic_prioritizes_larger_single_day_group(monkeypatch) -> None:
     high = FakeGroup("rule-high", "4人グループ", date(2026, 7, 20), 4, ("day",))
     low = FakeGroup("rule-low", "3人グループ", date(2026, 7, 19), 3, ("day",))
@@ -41,7 +75,8 @@ def test_group_relaxation_diagnostic_prioritizes_larger_single_day_group(monkeyp
     )
 
     def fake_solve(probe_context, **_kwargs):
-        if not probe_context.staffing_groups:
+        assert len(probe_context.staffing_groups) == 2
+        if all(group.min_count == 0 for group in probe_context.staffing_groups):
             return SimpleNamespace(status=SolverStatus.SUCCESS, assignments={}, extra_early=set())
         counts = {
             (group.rule_id, group.target_date): group.min_count

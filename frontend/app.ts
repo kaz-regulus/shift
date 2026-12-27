@@ -16,6 +16,7 @@ import { OperationsFeature } from "./features/operations";
 import { ScheduleFeature } from "./features/schedule";
 import { ShiftFeature } from "./features/shifts";
 import { StaffingFeature } from "./features/staffing";
+import { initializeExceptions } from "./features/staffing-exceptions";
 
 type Bootstrap = {
   employees: Employee[];
@@ -160,12 +161,14 @@ async function initialize(): Promise<void> {
       scheduleFeature.refreshBootstrap();
     }
   });
+  const exceptions = initializeExceptions(() => state.period, () => staffingFeature.hasPending());
   staffingFeature = new StaffingFeature({
     groupRules: () => state.staffingGroupRules,
     shifts: () => state.shifts,
-    onGroupRulesSaved: (rules) => {
+    onGroupRulesSaved: async (rules) => {
       state.staffingGroupRules = rules;
       scheduleFeature.refreshBootstrap();
+      await exceptions.load();
     }
   });
   scheduleFeature = new ScheduleFeature({
@@ -174,6 +177,7 @@ async function initialize(): Promise<void> {
     periods: () => state.periods,
     onPeriodChanged: (period) => {
       state.period = period;
+      if (state.view === "staffing") void exceptions.load();
       employeesFeature.refreshChecks();
       refreshDashboard?.();
     },
@@ -201,7 +205,9 @@ async function initialize(): Promise<void> {
     switch (state.view) {
       case "employees": return employeesFeature.savePending();
       case "shifts": return shiftsFeature.savePending();
-      case "staffing": return staffingFeature.savePending();
+      case "staffing":
+        if (staffingFeature.hasPending() && !await staffingFeature.savePending()) return false;
+        return exceptions.savePending();
       case "schedule": return scheduleFeature.savePending();
       default: return false;
     }
@@ -212,6 +218,7 @@ async function initialize(): Promise<void> {
   scheduleFeature.initialize();
   refreshDashboard = initializeDashboard(scheduleFeature);
   window.addEventListener("shiftplanner:view", () => {
+    if (state.view === "staffing") void exceptions.load();
     if (state.view === "dashboard") {
       void refreshMetrics().catch(() => showMessage("概要の件数を更新できませんでした。", "error"));
     }

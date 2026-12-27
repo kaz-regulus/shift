@@ -35,6 +35,7 @@ from shift_planner.models import (
     ScheduleVersion,
     ShiftRequest,
     ShiftType,
+    StaffingException,
     StaffingGroupRule,
     StaffingRule,
 )
@@ -83,6 +84,7 @@ class SchedulingContext:
     # Diagnostic probes can suppress only the derived ③/④ absence replacement
     # without changing the underlying requests or employee defaults.
     part_replacement_exclusions: set[tuple[str, date]] = field(default_factory=set)
+    staffing_exceptions: dict[tuple[date, str], int | None] = field(default_factory=dict)
 
     @property
     def shifts_by_id(self) -> dict[str, ShiftType]:
@@ -300,6 +302,10 @@ def part_replacement_floor(marker: str) -> Floor:
 
 
 def employee_can_cover_part_replacement(employee: Employee, marker: str) -> bool:
+    if marker == "34":
+        return employee.employment_type == EmploymentType.FULL_TIME and employee.primary_floor in {
+            Floor.FLOOR_3, Floor.FLOOR_4, Floor.COMMON,
+        }
     return (
         employee.employment_type == EmploymentType.FULL_TIME
         and employee.primary_floor in {part_replacement_floor(marker), Floor.COMMON}
@@ -517,30 +523,23 @@ def part_replacement_sources(context: SchedulingContext) -> list[PartReplacement
 
 
 def part_replacement_requirements(context: SchedulingContext) -> list[PartReplacementRequirement]:
-    missing_part_additions: dict[tuple[date, str, str], int] = {}
+    missing: dict[tuple[date, str], set[str]] = {}
     for source in part_replacement_sources(context):
-        key = (
-            source.target_date,
-            source.marker,
-            source.replacement_shift_type_id,
-        )
-        # One replacement covers the absence of the date/floor marker itself;
-        # it is not multiplied by the number of absent default employees.
-        missing_part_additions[key] = 1
+        key = (source.target_date, source.replacement_shift_type_id)
+        missing.setdefault(key, set()).add(source.marker)
 
-    return [
-        PartReplacementRequirement(
-            target_date=target_date,
-            marker=marker,
-            shift_type_id=shift_id,
-            required_count=count,
-        )
-        for (target_date, marker, shift_id), count in sorted(
-            missing_part_additions.items(),
-            key=lambda item: (item[0][0], item[0][1], item[0][2]),
-        )
-        if count > 0
-    ]
+    shifts = context.shifts_by_id
+    requirements = []
+    for (day, shift_id), markers in sorted(missing.items()):
+        credited_id = shifts[shift_id].credited_shift_id() or shift_id
+        limit = context.staffing_exceptions.get((day, credited_id), len(markers))
+        if limit is None:
+            continue
+        if limit == 1 and markers == {"3", "4"}:
+            markers = {"34"}
+        for marker in sorted(markers):
+            requirements.append(PartReplacementRequirement(day, marker, shift_id, 1))
+    return requirements
 
 
 def part_replacement_additions(context: SchedulingContext) -> dict[tuple[date, str], int]:
@@ -570,6 +569,10 @@ def part_replacement_additions(context: SchedulingContext) -> dict[tuple[date, s
 
     additions: dict[tuple[date, str], int] = {}
     for key in set(missing_part_additions) | set(relief_request_additions):
+        day, shift_id = key
+        credited_key = (day, shifts_by_id[shift_id].credited_shift_id() or shift_id)
+        if credited_key in context.staffing_exceptions:
+            continue
         additions[key] = max(
             missing_part_additions.get(key, 0),
             relief_request_additions.get(key, 0),
@@ -771,15 +774,30 @@ def load_context(
     staffing_groups, staffing_group_errors = resolve_staffing_group_rules(
         group_rule_rows, dates, shifts
     )
+    exceptions = session.scalars(
+        select(StaffingException).where(StaffingException.period_id == period_id)
+    ).all()
+    staffing_exceptions = {
+        (row.target_date, row.shift_type_id): row.count
+        for row in exceptions if row.shift_type_id
+    }
+    group_counts = {
+        (row.group_rule_id, row.target_date): row.count or 0
+        for row in exceptions if row.group_rule_id
+    }
+    staffing_groups = [
+        replace(group, min_count=group_counts.get((group.rule_id, group.target_date), group.min_count))
+        for group in staffing_groups
+    ]
     original_groups = staffing_groups
     if staffing_group_relaxations:
         staffing_groups = [
             replace(
                 group,
-                min_count=staffing_group_relaxations.get(
+                min_count=min(group.min_count, staffing_group_relaxations.get(
                     (group.rule_id, group.target_date),
                     group.min_count,
-                ),
+                )),
             )
             for group in staffing_groups
         ]
@@ -896,6 +914,20 @@ def load_context(
             }
 
     errors = [*staffing_errors, *staffing_group_errors]
+    valid_groups = {(g.rule_id, g.target_date) for g in staffing_groups}
+    active_ids = {s.id for s in shifts}
+    credit_ids = {s.credited_shift_id() for s in shifts} & active_ids
+    for row in exceptions:
+        day = row.target_date
+        if row.group_rule_id and (row.group_rule_id, day) not in valid_groups:
+            reason = "勤務グループが適用停止または対象曜日外です"
+        elif row.shift_type_id and row.shift_type_id not in credit_ids:
+            reason = "勤務区分が使用停止または人数算入先の対象外です"
+        elif row.shift_type_id in leader_ids and day in external_leaders and row.count:
+            reason = "外部夜勤リーダーの登録と内部リーダーの人数指定が競合しています"
+        else:
+            continue
+        errors.append(f"{day}：{reason}。「必要人数」の日付別例外設定を修正または削除してください。")
     if not employees:
         errors.append("生成対象の職員が登録されていません")
     if not shifts:
@@ -944,6 +976,11 @@ def load_context(
             for item in period.employee_settings
         ],
         "requests": [item.to_dict() for item in period.requests],
+        "staffing_exceptions": sorted(
+            (row.target_date.isoformat(), "shift" if row.shift_type_id else "group",
+             row.shift_type_id or row.group_rule_id, row.count)
+            for row in exceptions
+        ),
         "staffing": sorted(
             (target_date.isoformat(), shift_id, count)
             for (target_date, shift_id), count in staffing.items()
@@ -1053,6 +1090,7 @@ def load_context(
         weekday_category_bans=weekday_category_bans,
         requests=requests,
         staffing=staffing,
+        staffing_exceptions=staffing_exceptions,
         staffing_groups=staffing_groups,
         part_patterns=part_patterns,
         part_weekly_defaults=part_weekly_defaults,

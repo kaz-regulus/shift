@@ -144,6 +144,8 @@ export type Assignment = {
   is_changed_from_absence_base?: boolean;
 };
 
+type StaffingWarning = { code: string; message: string };
+
 export type Version = {
   condition_changes?: Array<{label: string; before: string; after: string}> | null;
   id: string;
@@ -151,11 +153,13 @@ export type Version = {
   status: string;
   solver_status: string;
   assignments?: Assignment[];
-  warnings?: Array<{ severity: string; message: string }>;
+  warnings?: Array<{ severity: string; message: string; code?: string }>;
+  staffing_warnings?: StaffingWarning[];
   current_rule_errors?: string[];
 };
 
 export type GenerationJob = {
+  staffing_warnings?: StaffingWarning[];
   job_id: string;
   period_id: string;
   status: "queued" | "running" | "succeeded" | "failed";

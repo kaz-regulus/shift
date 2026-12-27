@@ -9,6 +9,7 @@ def test_existing_database_adds_missing_employee_employment_dates(app, simple_pe
     config = app.config["APP_CONFIG"]
     with app.app_context():
         with get_engine().begin() as connection:
+            connection.exec_driver_sql("DROP TABLE staffing_exceptions")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN remembered_settings")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN hired_on")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN retired_on")
@@ -29,10 +30,14 @@ def test_existing_database_adds_missing_employee_employment_dates(app, simple_pe
             for column in sa.inspect(get_engine()).get_columns("schedule_versions")
         )
         with get_engine().connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM staffing_exceptions").scalar_one() == 0
+            assert connection.exec_driver_sql(
+                "SELECT requires_one_staffing FROM shift_types WHERE code = '3_DAY'"
+            ).scalar_one() == 1
             version = connection.execute(
                 sa.text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             assert connection.exec_driver_sql(
                 "SELECT DISTINCT remembered_settings FROM employees"
             ).scalars().all() == ["{}"]
-        assert version == "0020_remembered_settings"
+        assert version == "0021_staffing_exceptions"

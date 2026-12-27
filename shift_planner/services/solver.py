@@ -294,7 +294,17 @@ def _eligible_shift(
         pattern = context.part_patterns.get((employee.id, target_date.weekday()))
         return pattern is not None and pattern.shift_type_id == shift.id
 
-    fixed_shift_id = context.fixed_assignments.get((employee.id, target_date))
+    key = employee.id, target_date
+    if shift.is_night_leader and target_date in context.external_leaders:
+        return False
+    fixed_shift_id = context.fixed_assignments.get(key)
+    if context.staffing_exceptions.get((target_date, shift.credited_shift_id() or shift.id), 1) is None:
+        request = context.requests.get(key)
+        manual = key in context.manual_fixed_assignments and fixed_shift_id == shift.id
+        requested = request and request.request_type == RequestType.SHIFT and request.shift_type_id == shift.id
+        default = not request and employee.employment_type == EmploymentType.PART_TIME and has_part_weekly_default_shift()
+        if not (manual or requested or default):
+            return False
     if fixed_shift_id == shift.id:
         if shift.category == ShiftCategory.ABSENCE:
             return True
@@ -386,8 +396,13 @@ def _group_credited_shift_ids_by_date(context: SchedulingContext) -> dict[date, 
 def staffing_count_bounds(
     context: SchedulingContext,
     replacement_additions: dict[tuple[date, str], int] | None = None,
+    *,
+    include_fixed: bool = True,
 ) -> dict[tuple[date, str], tuple[int, bool]]:
     """Return each credited shift's minimum and whether its count is exact."""
+    from shift_planner.services.staffing_overrides import fixed_staffing
+
+    fixed = fixed_staffing(context) if include_fixed else {}
     if replacement_additions is None:
         replacement_additions = part_replacement_additions(context)
     minimums = request_only_staffing_minimums(context)
@@ -409,10 +424,16 @@ def staffing_count_bounds(
                 credited_id in flexible_ids or credited_id in group_ids.get(day, set())
             )
             required = context.staffing.get(key, 0) if exact else 0
-            bounds[key] = (
-                max(required + replacement_additions.get(key, 0), minimums.get(key, 0)),
-                exact,
-            )
+            if key in context.staffing_exceptions:
+                required = context.staffing_exceptions[key] or 0
+                exact = True
+            else:
+                required += replacement_additions.get(key, 0)
+                if key not in context.staffing:
+                    required = max(required, minimums.get(key, 0))
+            if exact:
+                required = max(required, len(fixed.get(key, {})))
+            bounds[key] = (required, exact)
     return bounds
 
 
@@ -543,6 +564,7 @@ def solve_context(
     staffing_group_shortfall_penalties: list[cp_model.IntVar] = []
 
     # Only plain days share eligibility. Keep the cache local to this model/phase.
+    disabled_days = {day for (day, _), count in context.staffing_exceptions.items() if count is None}
     weekday_sensitive = {row[0] for row in context.weekday_bans | context.weekday_category_bans}
     for employee in context.employees:
         ordinary = None
@@ -550,7 +572,8 @@ def solve_context(
             if not employee.is_available(target_date):
                 continue
             key = employee.id, target_date
-            reusable = (employee.id not in weekday_sensitive and key not in context.requests
+            reusable = (target_date not in disabled_days and target_date not in context.external_leaders
+                        and employee.id not in weekday_sensitive and key not in context.requests
                         and key not in context.fixed_assignments and key not in request_overrides
                         and (employee.id, target_date.weekday()) not in context.part_patterns
                         and key not in context.part_default_suppressions)
@@ -986,7 +1009,9 @@ def solve_context(
         credited_vars = countable_variables_by_date_shift.get((target_date, shift_id), [])
         model.add(sum(credited_vars) == additional)
 
+    replacement_slots: dict[tuple[date, str], int] = defaultdict(int)
     for requirement in part_replacement_requirements(context):
+        replacement_slots[requirement.target_date, requirement.shift_type_id] += requirement.required_count
         candidate_vars = [
             variable
             for employee_id, variable in countable_employee_variables_by_date_shift.get(
@@ -1009,6 +1034,15 @@ def solve_context(
                 elapsed_seconds=time.monotonic() - started,
             )
         model.add(sum(candidate_vars) >= requirement.required_count)
+
+    # A common-floor employee cannot fill both floor slots at once.
+    for slot, count in replacement_slots.items():
+        if count > 1:
+            model.add(sum(
+                variable
+                for eid, variable in countable_employee_variables_by_date_shift.get(slot, [])
+                if employee_can_cover_part_replacement(employees_by_id[eid], "34")
+            ) >= count)
 
     replacements = [s for s in context.shifts if is_part_replacement_shift(s)]
     for employee in context.employees:
@@ -1714,6 +1748,9 @@ def generate_schedule(
     if result.staffing_group_shortfalls:
         response["staffing_group_shortfalls"] = result.staffing_group_shortfalls
     if result.status in {SolverStatus.SUCCESS, SolverStatus.FEASIBLE_TIMEOUT}:
+        from shift_planner.services.staffing_overrides import staffing_warnings
+
+        response["staffing_warnings"] = staffing_warnings(context)
         from shift_planner.services.search_control import active_search
         search = active_search.get()
         if save and search and search.preview.get("version"):

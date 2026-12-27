@@ -8,6 +8,16 @@
   cursor: pointer;
 }
 
+#exceptions {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+#exceptions [hidden] { display: none; }
+#ex-count:disabled { background: #e2e8f0; }
+#ex-target { max-width: min(24rem, 100%); }
+#ex-list button + button { margin-left: .5rem; }
+#ex-list td:last-child { white-space: nowrap; }
+
 .staffing-master-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(18rem, 22rem);
