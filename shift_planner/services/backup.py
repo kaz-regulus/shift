@@ -60,9 +60,13 @@ def _check_sqlite_integrity(database_path: Path) -> None:
 
 
 def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
+    from shift_planner import APP_VERSION
+    from shift_planner.services.retention import LOCAL_REASONS, STAMP
+
     config = current_app.config["APP_CONFIG"]
     config.ensure_directories()
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    created = datetime.now()
+    timestamp = created.strftime(STAMP)
     output = config.backup_dir / f"shift-backup-{timestamp}.zip"
     with tempfile.TemporaryDirectory(dir=config.sync_work_dir) as temp_dir_name:
         temp_dir = Path(temp_dir_name)
@@ -70,7 +74,9 @@ def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
         _sqlite_snapshot(config.database_path, snapshot)
         manifest: dict[str, Any] = {
             "format_version": BACKUP_FORMAT_VERSION,
-            "created_at": datetime.now().isoformat(),
+            "created_at": created.isoformat(),
+            "app_version": APP_VERSION,
+            "integrity_checked": True,
             "reason": reason,
             "database_sha256": _sha256(snapshot),
             "database_size": snapshot.stat().st_size,
@@ -79,12 +85,13 @@ def create_backup_zip(*, reason: str, copy_external: bool = True) -> Path:
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(snapshot, "shift_planner.db")
             archive.write(manifest_path, "manifest.json")
     if reason in {"before-restore", "nas-sync"}:
         inspect_backup(output)
-    prune_backups()
+    if reason in LOCAL_REASONS:
+        prune_backups()
     if copy_external and config.nas_root:
         try:
             target_dir = config.nas_root / "ShiftPlannerBackups"
@@ -121,10 +128,27 @@ def inspect_backup(path: Path) -> dict[str, Any]:
         return manifest
 
 
+def _checkpoint_for_restore(database: Path) -> None:
+    connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=1)
+    try:
+        busy, _, _ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise FileBusyError("DBを使用中です。処理終了後に復元してください。")
+    finally:
+        connection.close()
+    for sidecar in _database_sidecar_paths(database)[1:]:
+        if sidecar.exists():
+            raise FileBusyError("DBの接続が残っています。終了後に復元してください。")
+
+
 def restore_backup_zip(
     path: Path, *, before_replace: Callable[[], None] | None = None
 ) -> dict[str, Any]:
+    from shift_planner.services.file_ops import require_local_path
+
     config = current_app.config["APP_CONFIG"]
+    require_local_path(config.database_path)
+    require_local_path(config.sync_work_dir)
     manifest = inspect_backup(path)
     with tempfile.TemporaryDirectory(dir=config.sync_work_dir) as temp_dir_name:
         restored_path = Path(temp_dir_name) / "restored.db"
@@ -132,12 +156,12 @@ def restore_backup_zip(
             restored_path.write_bytes(archive.read("shift_planner.db"))
         # Backup pruning may remove an older ZIP from the same day, so extraction
         # must finish before creating the safety backup.
-        safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
-        inspect_backup(safety_backup)
         temporary_target = config.database_path.with_name(
             f".{config.database_path.name}.{datetime.now().strftime('%Y%m%d%H%M%S%f')}.restore.tmp"
         )
         database_disposed = False
+        replaced = False
+        rollback = temporary_target.with_suffix(".rollback")
         try:
             # Prepare and validate the replacement before touching the live DB. If
             # copying fails because another process holds a file, the current DB
@@ -147,27 +171,46 @@ def restore_backup_zip(
                 raise RuntimeError("復元準備中のDBチェックサムがバックアップと一致しません")
             _check_sqlite_integrity(temporary_target)
 
-            if before_replace:
-                before_replace()
             dispose_database()
             database_disposed = True
-            for target in _database_sidecar_paths(config.database_path)[1:]:
-                safe_unlink(target, missing_ok=True)
+            _checkpoint_for_restore(config.database_path)
+            original = _sha256(config.database_path)
+            safety_backup = create_backup_zip(reason="before-restore", copy_external=False)
+            inspect_backup(safety_backup)
+            safe_copy2(config.database_path, rollback)
+            if _sha256(rollback) != original:
+                raise RuntimeError("復旧用DBの検証に失敗しました。")
+            if before_replace:
+                before_replace()
+            _checkpoint_for_restore(config.database_path)
+            if _sha256(config.database_path) != original:
+                raise RuntimeError("復元準備中にPC版が更新されました。再確認してください。")
             safe_replace(temporary_target, config.database_path)
+            replaced = True
             restored_sha256 = _sha256(config.database_path)
             if restored_sha256 != manifest.get("database_sha256"):
                 raise RuntimeError("復元したDBのチェックサムがバックアップと一致しません")
             _check_sqlite_integrity(config.database_path)
             initialize_database(config)
-            database_disposed = False
             _check_sqlite_integrity(config.database_path)
+            database_disposed = False
+            replaced = False
         except Exception:
+            if replaced:
+                dispose_database()
+                for sidecar in _database_sidecar_paths(config.database_path)[1:]:
+                    safe_unlink(sidecar, missing_ok=True)
+                safe_replace(rollback, config.database_path)
+                _check_sqlite_integrity(config.database_path)
             if database_disposed and config.database_path.exists():
                 initialize_database(config)
             raise
         finally:
             with suppress(OSError, FileBusyError):
                 safe_unlink(temporary_target, missing_ok=True)
+            if not replaced:
+                with suppress(OSError, FileBusyError):
+                    safe_unlink(rollback, missing_ok=True)
     return {
         "success": True,
         "manifest": manifest,
@@ -179,29 +222,6 @@ def restore_backup_zip(
 
 
 def prune_backups() -> None:
-    config = current_app.config["APP_CONFIG"]
-    backups = sorted(config.backup_dir.glob("shift-backup-*.zip"), reverse=True)
-    daily_kept: set[str] = set()
-    monthly_kept: set[str] = set()
-    keep: set[Path] = set()
-    for path in backups:
-        try:
-            timestamp = path.name.removeprefix("shift-backup-")[:15]
-            created = datetime.strptime(timestamp, "%Y%m%d-%H%M%S")
-        except ValueError:
-            keep.add(path)
-            continue
-        day_key = created.strftime("%Y-%m-%d")
-        month_key = created.strftime("%Y-%m")
-        if len(daily_kept) < 30 and day_key not in daily_kept:
-            daily_kept.add(day_key)
-            keep.add(path)
-        if len(monthly_kept) < 12 and month_key not in monthly_kept:
-            monthly_kept.add(month_key)
-            keep.add(path)
-    for path in backups:
-        if path not in keep:
-            try:
-                safe_unlink(path, missing_ok=True)
-            except FileBusyError:
-                continue
+    from shift_planner.services.retention import prune_local_backups
+
+    prune_local_backups(current_app.config["APP_CONFIG"].backup_dir)

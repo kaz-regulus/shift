@@ -1,0 +1,42 @@
+name: Release rehearsal (no signing or publishing)
+on:
+  workflow_dispatch:
+    inputs:
+      tested_sha:
+        description: 検証したmainの完全なSHA
+        required: true
+      version:
+        description: 模擬版番号 v1.1.N
+        required: true
+      verified:
+        description: 社用PCで確認済み
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  checks: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          TESTED: ${{ inputs.tested_sha }}
+          VERSION: ${{ inputs.version }}
+          VERIFIED: ${{ inputs.verified }}
+        with:
+          script: |
+            const {TESTED, VERSION, VERIFIED} = process.env
+            if (context.actor !== context.repo.owner || context.ref !== 'refs/heads/main' ||
+                process.env.GITHUB_RUN_ATTEMPT !== '1' || TESTED !== context.sha ||
+                VERIFIED !== 'true' || !/^v1\.1\.\d+$/.test(VERSION)) throw Error('Approval or version mismatch')
+            const head = await github.rest.repos.getBranch({...context.repo, branch: 'main'})
+            if (head.data.commit.sha !== TESTED) throw Error('Stale revision')
+            const tags = await github.rest.git.listMatchingRefs({...context.repo, ref: 'tags/' + VERSION})
+            if (tags.data.some(t => t.ref === 'refs/tags/' + VERSION)) throw Error('Already published')
+            const checks = await github.rest.checks.listForRef({...context.repo, ref: TESTED})
+            for (const name of ['verify', 'preview / package']) {
+              if (!checks.data.check_runs.some(c => c.app.slug === 'github-actions' && c.name === name && c.conclusion === 'success')) throw Error('Missing check: ' + name)
+            }
+            core.notice('Simulation only: ' + VERSION + ' ' + TESTED)

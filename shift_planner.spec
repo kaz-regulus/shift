@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
@@ -10,12 +11,9 @@ datas = [
     (str(project_root / "shift_planner" / "migrations"), "shift_planner/migrations"),
     (str(project_root / "alembic.ini"), "."),
 ]
-initial_settings_dir = project_root / "initial-settings"
-release_key = project_root / "release-public.pem"
-if release_key.exists():
-    datas.append((str(release_key), "."))
-elif initial_settings_dir.exists():
-    datas.append((str(initial_settings_dir), "initial-settings"))
+metadata = Path(os.environ.get("SHIFT_BUILD_METADATA", "build/release-metadata")).resolve()
+shared = [(str(metadata / file), ".") for file in ("release-public.pem", "build-info.json")]
+datas += shared
 datas += collect_data_files("ortools")
 binaries = collect_dynamic_libs("ortools")
 hiddenimports = [
@@ -42,12 +40,19 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="ShiftPlanner",
+    name="ShiftPlannerApp",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
     console=False,
+    icon=str(project_root / "shift_planner" / "static" / "icons" / "app.ico"),
+)
+bootstrap = Analysis(["standalone_launcher.py"], pathex=[str(project_root)],
+                     datas=shared, excludes=["pytest", "playwright"])
+launcher = EXE(
+    PYZ(bootstrap.pure), bootstrap.scripts, bootstrap.binaries, bootstrap.datas, [],
+    name="ShiftPlanner", console=False, upx=False,
     icon=str(project_root / "shift_planner" / "static" / "icons" / "app.ico"),
 )
 coll = COLLECT(
@@ -58,3 +63,8 @@ coll = COLLECT(
     upx=True,
     name="ShiftPlanner",
 )
+root = Path(coll.name)
+(root / "app").mkdir()
+for item in ("ShiftPlannerApp.exe", "_internal"):
+    (root / item).rename(root / "app" / item)
+Path(launcher.name).rename(root / "ShiftPlanner.exe")

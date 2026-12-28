@@ -1,5 +1,10 @@
 # Project Instructions
 
+## PC・Cloudの引き継ぎ
+- 開始時は git status -sb と git fetch origin で作業ブランチとPRの最新SHAを確認。未反映差分や先行更新があれば停止し、上書きしない。
+- 実装完了時は差分のレビューと機密確認後、対象ファイルだけをステージし python scripts/check_share.py を実行。承認された開発作業だけを feature/* または fix/* へコミットし python scripts/handoff.py で検査・反映する。調査のみ、計画のみ、送信禁止の依頼では実行しない。
+- PRへ変更内容、検査結果、残作業を記録しWindows CIを確認。失敗時は未反映範囲を明記。mainへの統合・正式配信は別途本人の明示指示が必要。詳細は CLOUD.md。
+
 - 回答、画面文言、運用ドキュメントは原則として日本語を使用する。
 - SQLiteの稼働DBをネットワーク共有上で直接開かない。
 - 希望勤務・希望休は自動で解除しない。

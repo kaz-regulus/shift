@@ -783,10 +783,11 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
 
     bounds = staffing_count_bounds(context)
     saturated = saturated_staffing(context, bounds)
+    shifts_by_id = context.shifts_by_id
     required_nights = sum(
         count
         for (_, shift_id), (count, _) in bounds.items()
-        if context.shifts_by_id[shift_id].category == ShiftCategory.NIGHT
+        if shifts_by_id[shift_id].category == ShiftCategory.NIGHT
     )
     requested_nights: dict[str, int] = defaultdict(int)
     for (employee_id, _), request in context.requests.items():
@@ -828,7 +829,6 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
             }
         )
 
-    shifts_by_id = context.shifts_by_id
     for requirement in part_replacement_requirements(context):
         target_date = requirement.target_date
         shift_id = requirement.shift_type_id

@@ -279,6 +279,10 @@ def handle_integrity_error(error: IntegrityError) -> tuple[Response, int]:
 def health() -> Response:
     session = get_session()
     session.execute(select(1))
+    if current_app.config.get("LAUNCH_PROBE"):
+        from shift_planner import APP_VERSION
+
+        return jsonify(status="ok", version=APP_VERSION)
     return jsonify({"status": "ok"})
 
 

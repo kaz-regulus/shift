@@ -507,6 +507,24 @@ def _fixed_paid_leave_units_for_employee(
     return total
 
 
+def _ordinary_day_check(context: SchedulingContext):
+    """日付固有の配置条件がない在籍日だけ、職員別の候補を再利用できる。"""
+    disabled = {day for (day, _), count in context.staffing_exceptions.items() if count is None}
+    weekday_sensitive = {row[0] for row in context.weekday_bans | context.weekday_category_bans}
+
+    def ordinary(employee_id: str, day: date) -> bool:
+        key = employee_id, day
+        return (
+            day not in disabled and day not in context.external_leaders
+            and employee_id not in weekday_sensitive and key not in context.requests
+            and key not in context.fixed_assignments
+            and (employee_id, day.weekday()) not in context.part_patterns
+            and key not in context.part_default_suppressions
+        )
+
+    return ordinary
+
+
 def solve_context(
     context: SchedulingContext,
     *,
@@ -564,19 +582,14 @@ def solve_context(
     staffing_group_shortfall_penalties: list[cp_model.IntVar] = []
 
     # Only plain days share eligibility. Keep the cache local to this model/phase.
-    disabled_days = {day for (day, _), count in context.staffing_exceptions.items() if count is None}
-    weekday_sensitive = {row[0] for row in context.weekday_bans | context.weekday_category_bans}
+    ordinary_day = _ordinary_day_check(context)
     for employee in context.employees:
         ordinary = None
         for target_date in context.dates:
             if not employee.is_available(target_date):
                 continue
             key = employee.id, target_date
-            reusable = (target_date not in disabled_days and target_date not in context.external_leaders
-                        and employee.id not in weekday_sensitive and key not in context.requests
-                        and key not in context.fixed_assignments and key not in request_overrides
-                        and (employee.id, target_date.weekday()) not in context.part_patterns
-                        and key not in context.part_default_suppressions)
+            reusable = key not in request_overrides and ordinary_day(employee.id, target_date)
             candidates = ordinary if reusable else None
             if candidates is None:
                 candidates = [s for s in context.shifts if _eligible_shift(

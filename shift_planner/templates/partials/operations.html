@@ -5,6 +5,23 @@
       <p>ローカルバックアップとNASへのスナップショット共有を管理します。</p>
     </div>
   </div>
+  <section id="maintenance" class="panel mb-5 space-y-3 text-sm" aria-labelledby="maintenance-title">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h3 id="maintenance-title" class="font-semibold">アプリの更新</h3>
+      <button id="maintenance-report" type="button" class="button-secondary">診断情報を保存</button>
+    </div>
+    <p id="maintenance-version">現在版・取得版を確認中</p>
+    <p id="maintenance-state" role="status"></p>
+    <div class="flex flex-wrap gap-2">
+      <button type="button" class="button-secondary" data-update="check" disabled>更新を確認</button>
+      <button type="button" class="button-primary" data-update="now" disabled>今すぐ更新</button>
+      <button type="button" class="button-secondary" data-update="exit" disabled>正常終了時に更新</button>
+      <button type="button" class="button-secondary" data-update="later" disabled>後で</button>
+      <button type="button" class="button-secondary" data-update="retry" disabled>再試行</button>
+    </div>
+    <p id="maintenance-reason" class="text-slate-700"></p>
+    <p id="maintenance-result" role="status"></p>
+  </section>
   <div class="grid lg:grid-cols-2 gap-5">
     <div class="panel lg:order-last">
       <h3 class="font-semibold">バックアップ</h3>
@@ -54,5 +71,27 @@
       </div>
       <p class="mt-2 text-xs text-slate-600">NASへ保存は、各タブの保存ボタンでローカルDBに保存済みの内容だけを共有します。未保存の下書きは共有されません。</p>
     </div>
+  </div>
+  <div class="grid lg:grid-cols-2 gap-5 mt-5">
+    <section id="maintenance-retention" class="panel space-y-3 text-sm">
+      <h3 class="font-semibold">バックアップの保持設定</h3>
+      <label>設定対象
+        <select id="retention-scope" class="field-input">
+          <option value="local">このPC</option>
+          <option value="shared">NAS（全PC共通）</option>
+        </select>
+      </label>
+      <div id="retention-fields" class="grid grid-cols-2 gap-2"></div>
+      <p>手動バックアップは削除しません。保持条件のどれかに該当するものを残します。</p>
+      <p id="retention-result" role="status"></p>
+      <div class="flex flex-wrap gap-2">
+        <button id="retention-save" type="button" class="button-primary" disabled>保持設定を保存</button>
+        <button id="retention-refresh" type="button" class="button-secondary">再読込</button>
+      </div>
+    </section>
+    <section class="panel text-sm space-y-3">
+      <h3 class="font-semibold">同期履歴</h3>
+      <div id="maintenance-history" class="max-h-64 overflow-auto"></div>
+    </section>
   </div>
 </section>

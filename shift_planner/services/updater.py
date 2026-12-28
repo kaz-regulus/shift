@@ -173,7 +173,8 @@ def schedule_staged_update(staged_path: Path) -> dict[str, Any]:
     config = current_app.config["APP_CONFIG"]
     source = staged_path.resolve()
     updates_root = (config.data_dir / "updates").resolve()
-    if updates_root not in source.parents or not (source / "ShiftPlanner.exe").is_file():
+    if (updates_root not in source.parents or not (source / "ShiftPlanner.exe").is_file()
+            or not (source / "_internal").is_dir()):
         return {"success": False, "scheduled": False, "error": "更新元パスが不正です"}
     executable = Path(sys.executable).resolve()
     target = executable.parent
@@ -182,59 +183,117 @@ def schedule_staged_update(staged_path: Path) -> dict[str, Any]:
         or not executable.is_file()
         or not (target / "_internal").is_dir()
         or target in source.parents
-        or {p.name for p in target.iterdir()} != {"_internal", "ShiftPlanner.exe"}
+        or executable.name != "ShiftPlanner.exe"
+        or (target / "_internal").resolve().parent != target
+        or config.host not in {"127.0.0.1", "localhost", "0.0.0.0"}
     ):
         return {"success": False, "scheduled": False, "error": "インストール先が不正です"}
 
     helper_dir = config.data_dir / "updates"
     helper_dir.mkdir(parents=True, exist_ok=True)
+    from shift_planner.services.backup import create_backup_zip
+
+    create_backup_zip(reason="before-update", copy_external=False)
     script_path = helper_dir / "apply-update.ps1"
     log_path = helper_dir / "apply-update.log"
     script_path.write_text(
-        """param(
+        r"""param(
   [int]$ParentPid,
   [string]$Source,
   [string]$Target,
   [string]$ExecutableName,
-  [string]$LogPath
+  [string]$LogPath,
+  [int]$Port
 )
 $ErrorActionPreference = "Stop"
-$backup = "$Target.previous.$ParentPid"
-$temporary = "$Target.updating.$ParentPid"
-$moved = $false
-function Invoke-WithRetry([scriptblock]$Action) {
-  $lastError = $null
-  for ($i = 0; $i -lt 6; $i++) {
+function Log([string]$Message) {
+  "$(Get-Date -Format o) $Message" | Add-Content -LiteralPath $LogPath -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+function Move-Part($From, $To, $Name) {
+  $src = Join-Path $From $Name
+  $dest = Join-Path $To $Name
+  for ($i = 1; ; $i++) {
     try {
-      & $Action
+      if ($Name -eq "_internal") { [IO.Directory]::Move($src,$dest) }
+      else { [IO.File]::Move($src,$dest) }
       return
     } catch {
-      $lastError = $_
-      Start-Sleep -Milliseconds (200 * ($i + 1))
+      if ($i -ge 8) { throw }
+      Start-Sleep -Milliseconds (200 * $i)
     }
   }
-  throw $lastError
 }
+$env:SHIFT_SKIP_UPDATE = "1"
+$exe = Join-Path $Target $ExecutableName
+$child = $null
+$saved = @()
+$installed = @()
+$token = [guid]::NewGuid().ToString("N")
+# Keep all moves on the installation volume. Never rename the installation folder.
+$work = Join-Path $Target (".shift-update-" + $token)
+$old = Join-Path $work "old"
+$new = Join-Path $work "new"
 try {
   Wait-Process -Id $ParentPid -ErrorAction SilentlyContinue
-  if ((Test-Path -LiteralPath $temporary) -or (Test-Path -LiteralPath $backup)) { throw "Update destination occupied" }
-  Invoke-WithRetry { New-Item -ItemType Directory -Path $temporary | Out-Null }
-  Invoke-WithRetry { Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $temporary -Recurse -Force }
-  Invoke-WithRetry { Move-Item -LiteralPath $Target -Destination $backup }
-  $moved = $true
-  Invoke-WithRetry { Move-Item -LiteralPath $temporary -Destination $Target }
-  Start-Process -FilePath (Join-Path $Target $ExecutableName) -WindowStyle Hidden
-  "Update applied: $(Get-Date -Format o)" | Set-Content -LiteralPath $LogPath -Encoding UTF8 -ErrorAction SilentlyContinue
-} catch {
-  $_ | Out-String | Set-Content -LiteralPath $LogPath -Encoding UTF8
-  if ($moved) {
-    if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination "$temporary.failed" }
-    Invoke-WithRetry { Move-Item -LiteralPath $backup -Destination $Target }
+  Log "Preparing update"
+  New-Item -Path $work -ItemType Directory | Out-Null
+  (Get-Item -LiteralPath $work).Attributes = [IO.FileAttributes]::Hidden
+  [IO.Directory]::CreateDirectory($old) | Out-Null
+  [IO.Directory]::CreateDirectory($new) | Out-Null
+  $parts = @($ExecutableName, "_internal")
+  foreach ($name in $parts) {
+    Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $new -Recurse -Force
   }
-  $env:SHIFT_SKIP_UPDATE = "1"
-  Start-Process -FilePath (Join-Path $Target $ExecutableName) -WindowStyle Hidden
-  exit 1
+  foreach ($name in $parts) {
+    Move-Part $Target $old $name
+    $saved += $name
+  }
+  foreach ($name in @("_internal",$ExecutableName)) {
+    Move-Part $new $Target $name
+    $installed += $name
+  }
+  $env:SHIFT_UPDATE_PROBE = $token
+  $child = Start-Process -FilePath $exe -WorkingDirectory $Target -WindowStyle Hidden -PassThru
+  $deadline = [datetime]::UtcNow.AddSeconds(90)
+  do {
+    if ($child.HasExited) { throw "Updated process exited: $($child.ExitCode)" }
+    if ([datetime]::UtcNow -gt $deadline) { throw "Updated server did not become ready" }
+    Start-Sleep -Milliseconds 400
+    try {
+      $req = [Net.WebRequest]::Create("http://127.0.0.1:$Port/api/health")
+      $req.Proxy = $null
+      $req.Timeout = 1500
+      $response = $req.GetResponse()
+      try { $ready = $response.Headers["X-Shift-Ready"] -eq $token }
+      finally { $response.Close() }
+    } catch { $ready = $false }
+  } until ($ready)
+  Log "Update applied; server ready"
+} catch {
+  Log "Update failed: $_"
+  try {
+    if ($child -and !$child.HasExited) {
+      $child.Kill()
+      $child.WaitForExit()
+    }
+    foreach ($name in $installed) { Move-Part $Target $new $name }
+    foreach ($name in $saved) { Move-Part $old $Target $name }
+    $env:SHIFT_UPDATE_PROBE = $null
+    Start-Process -FilePath $exe -WorkingDirectory $Target -WindowStyle Hidden
+    Log "Previous application relaunched"
+  } catch {
+    Log "Restore failed; retained $work : $_"
+    exit 1
+  }
 }
+if (Test-Path -LiteralPath $work) {
+  $resolved = (Get-Item -LiteralPath $work -Force).FullName
+  if ($resolved -eq (Join-Path $Target (".shift-update-" + $token))) {
+    try { Remove-Item -LiteralPath $resolved -Recurse -Force }
+    catch { Log "Temporary folder retained: $_" }
+  }
+}
+if (!$ready) { exit 1 }
 """,
         encoding="utf-8",
     )
@@ -258,6 +317,8 @@ try {
             executable.name,
             "-LogPath",
             str(log_path),
+            "-Port",
+            str(config.port),
         ],
         close_fds=True,
         cwd=helper_dir,
