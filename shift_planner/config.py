@@ -36,7 +36,7 @@ class AppConfig:
         if settings_path.exists():
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
         nas_value = os.getenv("SHIFT_PLANNER_NAS_ROOT") or settings.get("nas_root")
-        nas_root = Path(str(nas_value)).expanduser().resolve() if nas_value else None
+        nas_root = Path(str(nas_value)).expanduser().absolute() if nas_value else None
         initial_settings_value = (
             os.getenv("SHIFT_PLANNER_INITIAL_SETTINGS_XLSX")
             or settings.get("initial_settings_path")

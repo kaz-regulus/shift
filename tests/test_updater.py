@@ -89,11 +89,23 @@ def test_public_release(app, tmp_path, monkeypatch):
     Path("shift_planner/__init__.py").write_text('APP_VERSION = "0.1.0"')
     release.main("prepare")
     root = Path("dist/ShiftPlanner")
-    (root / "_internal").mkdir(parents=True)
-    shutil.copy("release-public.pem", root / "_internal")
-    (root / "ShiftPlanner.exe").write_bytes(b"app")
+    shutil.copytree("build/release-metadata", root / "app/_internal")
+    (root / "ShiftPlanner.exe").write_bytes(b"launcher")
+    (root / "app/ShiftPlannerApp.exe").write_bytes(b"app")
     release.main("package")
     release.main("sign")
+    key = Path("build/release-metadata/release-public.pem")
+    updater.verify_release_manifest(json.loads(Path("shift-v2.json").read_bytes()), key)
+    assert not Path("package.zip").exists()
+    assert not Path("manifest.json").exists()
+    with zipfile.ZipFile("shift-v2.zip") as archive:
+        assert "ShiftPlanner.exe" not in archive.namelist()
+    # Exercise the legacy client against a legacy fixture, never the v2 payload.
+    with zipfile.ZipFile("package.zip", "w") as archive:
+        archive.writestr("ShiftPlanner.exe", b"app")
+    manifest = {"version": "1.0.42", "package_sha256": hashlib.sha256(Path("package.zip").read_bytes()).hexdigest()}
+    manifest["signature"] = base64.b64encode(private.sign(_canonical_manifest_payload(manifest))).decode()
+    Path("manifest.json").write_text(json.dumps(manifest))
     tag = "v1.0.42"
     calls = []
 
@@ -118,7 +130,6 @@ def test_public_release(app, tmp_path, monkeypatch):
     folder = tmp_path / "downloads"
     folder.mkdir()
     with app.app_context():
-        key = Path("release-public.pem")
         result = updater._github_update(folder, key)
         assert Path(result["staged_path"], "ShiftPlanner.exe").read_bytes() == b"app"
         assert calls == ["/latest", "/assets/1", "/assets/2"]
@@ -148,10 +159,19 @@ def test_windows_update_helper_runs_script(app, tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 8, raising=False)
     options = {}
-    monkeypatch.setattr(subprocess, "Popen", lambda args, **kwargs: options.update(kwargs))
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kwargs: options.update(args=args, **kwargs))
+    (install / "memo.txt").touch()
     with app.app_context():
+        assert not schedule_staged_update(staged)["scheduled"]
+        (staged / "_internal").mkdir()
         assert schedule_staged_update(staged)["scheduled"]
     assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
+    args = options["args"]
+    script = Path(args[args.index("-File") + 1]).read_text(encoding="utf-8")
+    assert "$Target.previous" not in script
+    assert "X-Shift-Ready" in script
+    assert "Move-Part $old $Target" in script
+    assert list(app.config["APP_CONFIG"].backup_dir.glob("shift-backup-*.zip"))
 
 
 def test_asset_redirect_drops_token():

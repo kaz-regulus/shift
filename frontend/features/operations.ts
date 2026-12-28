@@ -440,7 +440,10 @@ export class OperationsFeature {
       byId("sync-current-root").textContent = settings.nas_root || "未設定";
       byId("sync-data-root").textContent = settings.data_root || "未設定";
       const input = document.getElementById("sync-nas-root-input") as HTMLInputElement | null;
-      if (input && document.activeElement !== input) input.value = settings.nas_root || "";
+      if (input) {
+        input.defaultValue = settings.nas_root || "";
+        if (document.activeElement !== input) input.value = input.defaultValue;
+      }
     } catch (error) {
       byId("sync-current-root").textContent = "確認できませんでした";
       byId("sync-data-root").textContent = "確認できませんでした";

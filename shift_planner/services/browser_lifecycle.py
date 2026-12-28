@@ -113,6 +113,14 @@ def _shutdown_if_no_new_heartbeat(app: Flask, scheduled_at: float, reason: str) 
 
 
 def _shutdown_process(app: Flask, reason: str) -> None:
+    from shift_planner.routes.maintenance import prepare_shutdown
+
+    if not prepare_shutdown(app, reason):
+        timer = threading.Timer(10, _shutdown_if_no_new_heartbeat,
+                                args=(app, time.monotonic(), reason))
+        timer.daemon = True
+        timer.start()
+        return
     with _lock:
         if _state.shutdown_started:
             return

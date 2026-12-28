@@ -41,7 +41,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: package.zip
+          path: |
+            shift-v2.zip
+            ShiftPlanner-install.zip
           retention-days: 1
   publish:
     needs: build
@@ -61,6 +63,6 @@ jobs:
         env:
           RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-      - run: gh release create "v1.0.$GITHUB_RUN_NUMBER" package.zip manifest.json --target "$GITHUB_SHA" --generate-notes
+      - run: gh release create "v1.1.$GITHUB_RUN_NUMBER" ShiftPlanner-install.zip shift-v2.zip shift-v2.json --target "$GITHUB_SHA" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

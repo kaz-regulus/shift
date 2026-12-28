@@ -22,6 +22,9 @@ _session_factory: scoped_session[Session] | None = None
 
 def initialize_database(config: AppConfig) -> None:
     global _engine, _session_factory
+    from shift_planner.services.file_ops import require_local_path
+
+    require_local_path(config.database_path)
     config.ensure_directories()
     _engine = create_engine(
         f"sqlite:///{config.database_path.as_posix()}",

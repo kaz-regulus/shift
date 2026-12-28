@@ -7,6 +7,12 @@ _jobs = {}
 _lock = Lock()
 
 
+def diagnostic_running():
+    with _lock:
+        return any(not control.preview.get("done") and not control.stopped.is_set()
+                   for _, control in _jobs.values())
+
+
 def start(app, period_id):
     with _lock:
         for key, (period, control) in list(_jobs.items()):

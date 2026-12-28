@@ -1,41 +1,66 @@
 from __future__ import annotations
 
 import atexit
+import json
+import sys
 import logging
 import os
 import threading
 import time
 import webbrowser
-from pathlib import Path
+
 
 from waitress import serve
 
 from shift_planner import create_app
 from shift_planner.config import AppConfig
-from shift_planner.services.seed import ensure_default_shift_types
+from shift_planner.routes.maintenance import record
+from shift_planner.services import update_manager
 
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
     config = AppConfig.load()
-    app = create_app(config)
-    with app.app_context():
-        ensure_default_shift_types()
-        try:
-            from shift_planner.services.updater import schedule_staged_update, stage_update
+    probe = os.environ.pop("SHIFT_UPDATE_PROBE", None)
+    if getattr(sys, "frozen", False) and not probe:
+        raise RuntimeError("ShiftPlanner.exe から起動してください。")
+    try:
+        app = create_app(config)
+    except Exception:
+        record(config.data_dir, "startup", 500)
+        raise
+    if probe:
+        app.config["LAUNCH_PROBE"] = probe
+        @app.after_request
+        def update_ready(response):
+            from flask import request
 
-            update = {} if os.environ.pop("SHIFT_SKIP_UPDATE", None) else stage_update()
-            if update.get("success") and update.get("update_available"):
-                scheduled = schedule_staged_update(Path(str(update["staged_path"])))
-                if scheduled.get("scheduled"):
-                    return
-        except Exception as error:
-            logger.warning("更新を確認できませんでした (%s)", type(error).__name__)
-            (config.data_dir / "update-error.log").write_text(
-                f"更新を確認できませんでした: {type(error).__name__}",
-                encoding="utf-8",
-            )
+            if request.path == "/api/health" and response.status_code == 200:
+                response.headers["X-Shift-Ready"] = probe
+            return response
+
+        def check_updates():
+            root = config.data_dir
+            try:
+                result = root / "updates/apply-result.json"
+                if result.is_file():
+                    last = json.loads(result.read_bytes())
+                    if last["status"] in ("failed", "blocked"):
+                        state = update_manager.get_update_status(root)
+                        update_manager._save(root / "updates/v2", {
+                            **state, "status": "failed", "error_code": "ROLLBACK",
+                            "error": "更新できませんでした。復旧状態を確認してください。"
+                        })
+                        record(root, "update", 500)
+                    if last["status"] != "applying":
+                        result.unlink(missing_ok=True)
+                if update_manager.check_for_updates(root)["status"] == "failed":
+                    record(root, "update", 502)
+            except Exception:
+                record(root, "update", 500)
+
+        threading.Thread(target=check_updates, daemon=True).start()
 
     def shutdown_tasks() -> None:
         with app.app_context():

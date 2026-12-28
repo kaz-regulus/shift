@@ -10,6 +10,7 @@ from shift_planner.services.restrictions import is_explicit_shift_request, shift
 from shift_planner.services.scheduling_context import SchedulingContext, start_post_night_requests
 from shift_planner.services.solver import (
     _eligible_shift,
+    _ordinary_day_check,
     night_recovery_shift_ids,
     staffing_count_bounds,
 )
@@ -50,7 +51,7 @@ def staffing_candidate(context, employee, day, shift, saturated):
 
 
 def _employee_domains(
-    context: SchedulingContext, employee: Employee,
+    context: SchedulingContext, employee: Employee, *, ordinary_day=None,
 ) -> tuple[dict[date, set[str]], dict[date, dict[str, str]]]:
     """A superset of feasible assignments: only proven local conflicts remove edges.
 
@@ -73,29 +74,41 @@ def _employee_domains(
         domains[day] -= removed
         return bool(removed)
 
+    if ordinary_day is None:
+        ordinary_day = _ordinary_day_check(context)
+    template = None
     for day in context.dates:
+        available = employee.is_available(day)
+        reusable = available and ordinary_day(employee.id, day)
         request = context.requests.get((employee.id, day))
-        domains[day] = set()
-        for shift in context.shifts:
-            if not employee.is_available(day):
-                reasons[day][shift.id] = "生成対象外または在籍期間外"
-            elif employee.excluded_from_staffing_count:
-                reasons[day][shift.id] = "必須人数にカウントしない職員"
-            elif _eligible_shift(context, employee, day, shift, 5, {}):
-                domains[day].add(shift.id)
-            else:
-                explicit = is_explicit_shift_request(request, shift.id)
-                details = shift_restriction_reasons(
-                    context, employee, day, shift, phase=5,
-                    request_mode=explicit or context.fixed_assignments.get((employee.id, day)) == shift.id,
-                    ignore_employee_bans=explicit,
-                    ignore_floor_restriction=explicit,
-                )
-                reasons[day][shift.id] = (
-                    "、".join(item.reason for item in details)
-                    or "希望・勤務種既定などの自動配置条件を満たさない勤務"
-                )
+        if reusable and template is not None:
+            domains[day] = template[0].copy()
+            reasons[day] = template[1].copy()
+        else:
+            domains[day] = set()
+            for shift in context.shifts:
+                if not available:
+                    reasons[day][shift.id] = "生成対象外または在籍期間外"
+                elif employee.excluded_from_staffing_count:
+                    reasons[day][shift.id] = "必須人数にカウントしない職員"
+                elif _eligible_shift(context, employee, day, shift, 5, {}):
+                    domains[day].add(shift.id)
+                else:
+                    explicit = is_explicit_shift_request(request, shift.id)
+                    details = shift_restriction_reasons(
+                        context, employee, day, shift, phase=5,
+                        request_mode=explicit or context.fixed_assignments.get((employee.id, day)) == shift.id,
+                        ignore_employee_bans=explicit,
+                        ignore_floor_restriction=explicit,
+                    )
+                    reasons[day][shift.id] = (
+                        "、".join(item.reason for item in details)
+                        or "希望・勤務種既定などの自動配置条件を満たさない勤務"
+                    )
 
+        # 希望・パート既定・夜勤系列による絞り込みは日別のコピーにだけ適用する。
+        if reusable and template is None:
+            template = domains[day].copy(), reasons[day].copy()
         fixed = context.fixed_assignments.get((employee.id, day))
         if fixed:
             restrict(day, {fixed}, f"固定勤務（{shifts[fixed].symbol if fixed in shifts else fixed}）")
@@ -229,7 +242,10 @@ def simultaneous_staffing_summary(
         credited = shift.credited_shift_id()
         if credited is not None:
             aliases[credited].append(shift.id)
-    employee_domains = {e.id: _employee_domains(context, e) for e in context.employees}
+    ordinary_day = _ordinary_day_check(context)
+    employee_domains = {
+        e.id: _employee_domains(context, e, ordinary_day=ordinary_day) for e in context.employees
+    }
     issues, recommendations, checked = [], [], []
     for day in context.dates:
         demands = {sid: count for (d, sid), (count, _) in bounds.items() if d == day and count > 0}

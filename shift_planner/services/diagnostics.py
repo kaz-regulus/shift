@@ -568,6 +568,8 @@ def _staffing_group_summary(
     recommendations: list[dict[str, Any]] = []
     checked_constraints: list[dict[str, Any]] = []
 
+    if not any(group.min_count > 0 for group in context.staffing_groups):
+        return [], [], []
     saturated = saturated_staffing(context)
     for group in context.staffing_groups:
         if group.min_count <= 0:
