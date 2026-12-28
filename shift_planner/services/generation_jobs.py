@@ -101,6 +101,11 @@ _jobs: dict[str, GenerationJob] = {}
 _jobs_lock = threading.Lock()
 
 
+def generation_running() -> bool:
+    with _jobs_lock:
+        return any(job.status in RUNNING_STATUSES for job in _jobs.values())
+
+
 def _prune_completed_jobs_locked() -> None:
     completed = sorted(
         (job for job in _jobs.values() if job.status not in RUNNING_STATUSES),

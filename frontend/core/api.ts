@@ -13,7 +13,24 @@ export class ApiRequestError extends Error {
   }
 }
 
+let writes = 0;
+export const hasPendingWrites = () => writes > 0;
+
 export async function api<T>(url: string, options: RequestInit = {}): Promise<T> {
+  if (!options.method || options.method === "GET" || url.startsWith("/api/maintenance/")) {
+    return request<T>(url, options);
+  }
+  writes++;
+  window.dispatchEvent(new Event("shiftplanner:writing"));
+  try {
+    return await request<T>(url, options);
+  } finally {
+    writes--;
+    window.dispatchEvent(new Event("shiftplanner:writing"));
+  }
+}
+
+async function request<T>(url: string, options: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...options,
     headers: {

@@ -1,0 +1,36 @@
+name: Windows preview only
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -e ".[dev]"
+      - run: npm ci
+      - run: npm run build
+      - run: python scripts/build_preview.py
+      - run: python scripts/smoke_preview.py
+      - name: Record tested build
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash dist-maintenance/ShiftPlanner-preview.zip).Hash
+          "preview 1.1.0 -> 1.1.1 sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID sha256=$digest" | Tee-Object dist-maintenance/preview.txt >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            dist-maintenance/ShiftPlanner-preview.zip
+            dist-maintenance/preview.txt
+          if-no-files-found: error
+          retention-days: 3

@@ -12,6 +12,15 @@ import {
 } from "./staffing";
 
 const root = process.cwd();
+it("勤務グループ詳細は固定幅で、狭い画面では一覧の下に表示する", () => {
+  const template = document.createElement("template");
+  template.innerHTML = staffingTemplate;
+  const layout = template.content.querySelector(".staffing-master-layout")!;
+  expect(layout.classList.contains("flex")).toBe(false);
+  const styles = readFileSync(join(root, "frontend", "master-ui.css"), "utf8");
+  expect(styles).toContain("grid-template-columns: minmax(0, 1fr) 320px;");
+  expect(styles).toMatch(/@media \(max-width: 64rem\)\s*\{\s*\.staffing-master-layout\s*\{\s*grid-template-columns: minmax\(0, 1fr\);/);
+});
 const staffingTemplate = readFileSync(
   join(root, "shift_planner", "templates", "partials", "staffing.html"),
   "utf8"

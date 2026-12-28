@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import sys
+from pathlib import Path
+
 from flask import Flask
 
 from shift_planner.config import AppConfig
@@ -7,6 +11,11 @@ from shift_planner.db import close_session, initialize_database
 from shift_planner.logging_setup import configure_logging
 
 APP_VERSION = "0.1.0"
+UPDATE_CHANNEL = "development"
+if getattr(sys, "frozen", False):
+    info = json.loads((Path(sys._MEIPASS) / "build-info.json").read_text("utf-8"))
+    APP_VERSION = info["version"]
+    UPDATE_CHANNEL = info["channel"]
 
 
 def create_app(config: AppConfig | None = None) -> Flask:
@@ -21,9 +30,11 @@ def create_app(config: AppConfig | None = None) -> Flask:
 
     from shift_planner.routes.api import api
     from shift_planner.routes.pages import pages
+    from shift_planner.routes.maintenance import install_maintenance
 
     app.register_blueprint(pages)
     app.register_blueprint(api, url_prefix="/api")
+    install_maintenance(app)
     with app.app_context():
         from sqlalchemy import func, select
 

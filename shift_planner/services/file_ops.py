@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
 
@@ -17,6 +19,39 @@ DEFAULT_DELAY_SECONDS = 0.2
 
 class FileBusyError(RuntimeError):
     """Raised when Windows keeps a file locked after retrying."""
+
+
+def require_local_path(path: Path) -> None:
+    resolved = path.resolve()
+    if str(path).startswith(("\\\\", "//")) or str(resolved).startswith(("\\\\", "//")):
+        raise ValueError("SQLiteの保存先と作業先にはローカルディスクを指定してください。")
+    if os.name == "nt":
+        import ctypes
+
+        # Reject mapped network drives and unknown volumes as well as UNC paths.
+        if ctypes.windll.kernel32.GetDriveTypeW(resolved.anchor) not in (2, 3, 6):
+            raise ValueError("SQLiteの保存先がローカルディスクか確認できません。")
+
+
+@contextmanager
+def exclusive_file(path: Path):
+    """Keep one stable lock file: removing it could split contenders across inodes."""
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                raise
+            raise FileBusyError("NAS同期が進行中です。再確認してください。") from error
+        yield
 
 
 def _is_retryable_file_error(error: OSError) -> bool:

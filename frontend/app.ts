@@ -13,6 +13,7 @@ import type {
 import { EmployeeFeature } from "./features/employees";
 import { initializeDashboard } from "./features/dashboard";
 import { OperationsFeature } from "./features/operations";
+import { Maintenance, browserActivity } from "./features/maintenance";
 import { ScheduleFeature } from "./features/schedule";
 import { ShiftFeature } from "./features/shifts";
 import { StaffingFeature } from "./features/staffing";
@@ -36,14 +37,15 @@ function startBrowserLifecycleHeartbeat(): void {
     void fetch("/api/browser/heartbeat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify(browserActivity()),
       keepalive: true
     }).catch(() => undefined);
   };
   heartbeat();
+  window.addEventListener("shiftplanner:draftchange", heartbeat);
   window.setInterval(heartbeat, 10_000);
   window.addEventListener("pagehide", () => {
-    const payload = new Blob(["{}"], { type: "application/json" });
+    const payload = new Blob([JSON.stringify(browserActivity())], { type: "application/json" });
     if (navigator.sendBeacon) {
       navigator.sendBeacon("/api/browser/closed", payload);
       return;
@@ -201,6 +203,7 @@ async function initialize(): Promise<void> {
     }
   });
 
+  const maintenance = new Maintenance();
   setDraftSaver(async () => {
     switch (state.view) {
       case "employees": return employeesFeature.savePending();
@@ -209,6 +212,7 @@ async function initialize(): Promise<void> {
         if (staffingFeature.hasPending() && !await staffingFeature.savePending()) return false;
         return exceptions.savePending();
       case "schedule": return scheduleFeature.savePending();
+      case "operations": return maintenance.savePending();
       default: return false;
     }
   });
@@ -216,6 +220,7 @@ async function initialize(): Promise<void> {
   shiftsFeature.initialize();
   staffingFeature.initialize();
   scheduleFeature.initialize();
+  maintenance.initialize();
   refreshDashboard = initializeDashboard(scheduleFeature);
   window.addEventListener("shiftplanner:view", () => {
     if (state.view === "staffing") void exceptions.load();

@@ -52,6 +52,23 @@ def extend(context, days):
     context.period.end_date = context.dates[-1]
 
 
+def test_ordinary_domains_match_uncached_with_exceptions(staffing_case):
+    _, ctx, employees, shifts = staffing_case
+    extend(ctx, 7)
+    employee = employees[0]
+    sid = shifts["4_DAY"].id
+    ctx.staffing_exceptions[ctx.dates[1], sid] = None
+    request(ctx, employee, ctx.dates[2], kind=RequestType.OFF)
+    ctx.fixed_assignments[employee.id, ctx.dates[3]] = sid
+    expected = _employee_domains(ctx, employee, ordinary_day=lambda *_: False)
+    domains, reasons = _employee_domains(ctx, employee)
+    assert (domains, reasons) == expected
+    assert sid not in domains[ctx.dates[1]]
+    assert sid in domains[ctx.dates[0]] and sid in domains[ctx.dates[-1]]
+    assert domains[ctx.dates[0]] is not domains[ctx.dates[-1]]
+    assert reasons[ctx.dates[0]] is not reasons[ctx.dates[-1]]
+
+
 def test_overlap_shortage_reports_four_shifts_three_employees(staffing_case):
     _, context, employees, shifts = staffing_case
     context.employees = employees[:3]
