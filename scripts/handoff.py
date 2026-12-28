@@ -4,7 +4,7 @@ import sys
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+    return subprocess.check_output(["git", *args], encoding="utf-8").strip()
 
 
 def clean():
