@@ -43,6 +43,8 @@ from shift_planner.services.request_day_shifts import (
 )
 from shift_planner.services.request_staffing import request_only_staffing_minimums
 from shift_planner.services.restrictions import (
+    requested_recovery_work,
+    recovery_override_ids,
     SYSTEM_CATEGORIES,
     is_explicit_shift_request,
     is_shift_allowed,
@@ -439,6 +441,7 @@ def staffing_count_bounds(
 
 def night_recovery_shift_ids(
     context: SchedulingContext, employee: Employee, recovery_date: date, phase: int,
+    *, include_requests: bool = True,
 ) -> set[str]:
     """Share the night -> post-night -> rest/paid/allowed-work alternatives."""
     codes = context.shifts_by_code
@@ -455,6 +458,8 @@ def night_recovery_shift_ids(
             result.add(shift.id)
     elif employee.can_after_night_work and phase >= 4:
         result.update(shift.id for shift in context.shifts if shift.category == ShiftCategory.EARLY)
+    if include_requests:
+        result.update(recovery_override_ids(context, employee.id, recovery_date))
     return result
 
 
@@ -537,6 +542,7 @@ def solve_context(
     soft_staffing_groups: bool = False,
     staffing_group_shortfall_weight: int = 50,
     optimize: bool = True,
+    diagnostic_night_limits: dict[str, int] | None = None,
     solver_worker_count: int | None = None,
     solver_hints: dict[tuple[str, date], str] | None = None,
     progress_callback: ProgressCallback | None = None,
@@ -575,6 +581,7 @@ def solve_context(
     employee_auto_half_holiday_vars: dict[str, list[cp_model.IntVar]] = defaultdict(list)
     day_variables: dict[tuple[str, date], list[cp_model.IntVar]] = defaultdict(list)
     paid_shortfalls: list[cp_model.IntVar] = []
+    night_excess: list[cp_model.IntVar] = []
     night_deviations: list[cp_model.IntVar] = []
     soft_penalties: list[cp_model.LinearExpr] = []
     relief_penalties: list[cp_model.LinearExpr] = []
@@ -682,6 +689,22 @@ def solve_context(
             elapsed_seconds=time.monotonic() - started,
         )
 
+    def enforce_rest_after_requested_work(
+        employee_id: str, day: date, shift_ids: set[str], night: cp_model.IntVar | None = None,
+    ) -> None:
+        following = day + timedelta(days=1)
+        if following not in context.dates or requested_recovery_work(context, employee_id, following):
+            return
+        rest = var(employee_id, following, rest_shift.id)
+        for shift_id in shift_ids:
+            # A requested night starts its own mandatory post-night sequence.
+            if shifts_by_id[shift_id].category == ShiftCategory.NIGHT:
+                continue
+            work = var(employee_id, day, shift_id)
+            if work is not None:
+                required = work if night is None else night + work - 1
+                model.add(required <= (rest if rest is not None else 0))
+
     boundary_fixed: dict[tuple[str, date], str] = {}
     boundary_recovery_employees: set[str] = set()
     for employee in context.employees:
@@ -697,7 +720,7 @@ def solve_context(
                 boundary_fixed[(employee.id, context.period.start_date)] = successor_id
         if two_days_before and two_days_before.shift_type.category == ShiftCategory.NIGHT:
             boundary_recovery_employees.add(employee.id)
-        if previous_day and previous_day.is_after_night_work:
+        if previous_day and previous_day.is_after_night_work and not requested_recovery_work(context, employee.id, context.period.start_date):
             boundary_fixed[(employee.id, context.period.start_date)] = rest_shift.id
     if not context.has_previous_final_version:
         boundary_fixed.update(start_post_night_requests(context))
@@ -708,6 +731,13 @@ def solve_context(
             for shift in (rest_shift, paid_shift)
             if (recovery_var := var(employee_id, context.period.start_date, shift.id)) is not None
         ]
+        start = context.period.start_date
+        explicit_work = requested_recovery_work(context, employee_id, start)
+        for shift_id in explicit_work:
+            work = var(employee_id, start, shift_id)
+            if work is not None:
+                recovery_vars.append(work)
+        enforce_rest_after_requested_work(employee_id, start, explicit_work)
         model.add(sum(recovery_vars) == 1)
 
     for (employee_id, target_date), shift_id in boundary_fixed.items():
@@ -1087,7 +1117,10 @@ def solve_context(
             if recovery_var is not None:
                 allowed_day2.append(recovery_var)
         request_day2 = context.requests.get((employee.id, day2))
-        if employee.can_after_night_work and request_day2 and request_day2.shift_type_id:
+        explicit_work = recovery_override_ids(context, employee.id, day2)
+        if explicit_work:
+            enforce_rest_after_requested_work(employee.id, day2, explicit_work)
+        elif employee.can_after_night_work and request_day2 and request_day2.shift_type_id:
             requested_shift = context.shifts_by_id[request_day2.shift_type_id]
             if requested_shift.category in {
                 ShiftCategory.EARLY,
@@ -1165,6 +1198,11 @@ def solve_context(
         )
         effective_night_max = max(employee.night_max, requested_night_count)
         model.add(sum(night_terms) <= effective_night_max)
+        if diagnostic_night_limits and employee.id in diagnostic_night_limits:
+            original_limit = max(diagnostic_night_limits[employee.id], requested_night_count)
+            excess = model.new_int_var(0, len(context.dates), f"night_excess_{employee.code}")
+            model.add(excess >= sum(night_terms) - original_limit)
+            night_excess.append(excess)
         deviation = model.new_int_var(0, 31, f"night_dev_{employee.code}")
         model.add_abs_equality(deviation, sum(night_terms) - employee.night_target)
         night_deviations.append(deviation)
@@ -1280,7 +1318,10 @@ def solve_context(
                         if recovery_var is not None:
                             allowed_day2.append(recovery_var)
                     request_day2 = context.requests.get((employee.id, day2))
-                    if (
+                    explicit_work = recovery_override_ids(context, employee.id, day2)
+                    if explicit_work:
+                        enforce_rest_after_requested_work(employee.id, day2, explicit_work, night_var)
+                    elif (
                         employee.can_after_night_work
                         and request_day2
                         and request_day2.shift_type_id
@@ -1382,6 +1423,8 @@ def solve_context(
         )
         if optimize:
             model.minimize(objective)
+    if night_excess:
+        model.minimize(sum(night_excess))
 
     for (employee_id, target_date), shift_id in solver_hints.items():
         if var(employee_id, target_date, shift_id) is None:

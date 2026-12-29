@@ -2287,10 +2287,14 @@ export class ScheduleFeature {
     const status = byId("diagnose-status");
     const originalText = button.textContent || "生成不能を診断";
     const startedAt = Date.now();
+    let stage = "診断を開始しています";
+    const list = byId("warning-list");
+    list.replaceChildren();
+    this.repairs = [];
     const renderElapsed = () => {
       if (epoch !== this.diagnosticEpoch) return;
       const elapsed = Math.floor((Date.now() - startedAt) / 1000);
-      status.textContent = `診断中... ${elapsed}秒経過 / 最大300秒`;
+      status.textContent = `診断中・${stage}　${elapsed}秒経過 / 最大300秒`;
     };
     button.disabled = true;
     button.textContent = "診断中...";
@@ -2307,6 +2311,8 @@ export class ScheduleFeature {
       while (epoch === this.diagnosticEpoch) {
         const result = await api<{
           done?: boolean;
+          stage?: string;
+          finding?: string;
           error?: string;
           message?: string;
           elapsed_seconds?: number;
@@ -2346,6 +2352,9 @@ export class ScheduleFeature {
           recommendations?: Array<{ title?: string; message?: string }>;
           relaxation_candidates?: StaffingGroupRelaxationCandidate[];
           checked_constraints?: Array<{
+            type?: string;
+            status?: string;
+            changes?: Array<{ employee_name: string; before: number; after: number }>;
             message?: string;
             member_shifts?: string[];
           }>;
@@ -2386,14 +2395,31 @@ export class ScheduleFeature {
         }>(`/api/diagnostic-jobs/${job_id}`);
         if (epoch !== this.diagnosticEpoch) return;
         if (result.error) throw new Error(result.error);
-        const state = JSON.stringify(result);
-        if (!result.done && (previous === state || (!result.repair_options?.length && !result.diagnostic_issues?.length))) {
+        if (result.stage) {
+          stage = result.stage;
+          renderElapsed();
+        }
+        const state = JSON.stringify(result, (key, value) => key === "stage" ? undefined : value);
+        if (!result.done && previous === state) {
           await new Promise(resolve => window.setTimeout(resolve, 500));
           continue;
         }
         previous = state;
-        this.renderGenerationRelaxationCandidates(result.relaxation_candidates || []);
+        const candidates = result.relaxation_candidates || [];
+        if (JSON.stringify(candidates) !== JSON.stringify(this.generationRelaxationCandidates)) {
+          const selected = this.selectedGenerationRelaxations();
+          this.renderGenerationRelaxationCandidates(candidates);
+          candidates.forEach((candidate, index) => {
+            if (selected.some(item => item.rule_id === candidate.rule_id && item.target_date === candidate.target_date)) {
+              const input = document.querySelector<HTMLInputElement>(`[data-generation-relaxation-index="${index}"]`);
+              if (input) input.checked = true;
+            }
+          });
+        }
 
+        const findingHtml = result.finding
+          ? `<p role="status" class="mb-3 rounded-md border border-blue-200 bg-blue-50 p-3">${escapeHtml(result.finding)}</p>`
+          : "";
         const diagnosticHtml = (result.diagnostic_issues || []).length
           ? `<div class="mb-3 space-y-3">${(result.diagnostic_issues || [])
               .map((issue) => {
@@ -2501,10 +2527,23 @@ export class ScheduleFeature {
                 .join("")}</ul>
             </div>`
           : "";
-        const checkedHtml = (result.checked_constraints || []).length
+        const nightCheck = result.checked_constraints?.find(item => item.type === "NIGHT_LIMIT_CHECK");
+        const nightHtml = nightCheck
+          ? `<section class="mb-3 rounded-md border p-3 ${
+              nightCheck.status === "VERIFIED" ? "border-emerald-200 bg-emerald-50" : "border-slate-200 bg-white"
+            }">
+              <strong>夜勤上限の試算${nightCheck.status === "VERIFIED" ? "（生成・検証済みの一例）" : ""}</strong>
+              <p class="mt-1">${escapeHtml(nightCheck.message || "")}</p>
+              ${nightCheck.changes?.length ? `<ul class="mt-2 list-disc pl-5">${nightCheck.changes.map(
+                row => `<li>${escapeHtml(row.employee_name)}　${row.before}回 → ${row.after}回（＋${row.after - row.before}回）</li>`
+              ).join("")}</ul>` : ""}
+            </section>`
+          : "";
+        const otherChecks = result.checked_constraints?.filter(item => item.type !== "NIGHT_LIMIT_CHECK") || [];
+        const checkedHtml = otherChecks.length
           ? `<details class="mb-3 rounded-md border border-slate-200 bg-white p-3">
               <summary class="cursor-pointer font-semibold">確認した条件</summary>
-              <ul class="mt-2 list-disc pl-5">${(result.checked_constraints || [])
+              <ul class="mt-2 list-disc pl-5">${otherChecks
                 .map((item) => {
                   const details = [
                     item.message || "",
@@ -2544,22 +2583,19 @@ export class ScheduleFeature {
             </div>`
           : "";
         byId("diagnosis-stale").hidden = true;
-        byId("warning-list").innerHTML =
-          diagnosticHtml ||
-          issueHtml ||
-          summaryHtml ||
-          warningHtml ||
-          recommendationHtml ||
-          checkedHtml ||
-          suggestionHtml
-            ? `${diagnosticHtml}${issueHtml}${summaryHtml}${suggestionHtml}${warningHtml}${recommendationHtml}${checkedHtml}`
-            : `<p>${escapeHtml(
-                result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
-              )}</p>`;
+        const detailsOpen = list.querySelector("details")?.open;
+        const html = findingHtml + nightHtml + diagnosticHtml + issueHtml + summaryHtml +
+          suggestionHtml + warningHtml + recommendationHtml + checkedHtml;
+        list.innerHTML = html || (result.done ? `<p>${escapeHtml(
+          result.message || "時間内に検証済みの候補を発見できませんでした。設定条件を確認してください。"
+        )}</p>` : "");
+        const details = list.querySelector("details");
+        if (detailsOpen && details) details.open = true;
         this.repairs = repairOptions.map(option => option.changes);
         this.refreshRepairs();
         if (!result.done) {
           if (repairOptions.length) button.textContent = "追加案を探索中...";
+          await new Promise(resolve => window.setTimeout(resolve, 500));
           continue;
         }
         status.textContent = `診断完了 ${result.elapsed_seconds ?? Math.round(

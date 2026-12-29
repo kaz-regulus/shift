@@ -188,7 +188,7 @@ def test_disallowed_work_after_night_remains_a_precheck_error(recovery_case):
     session, employee, period, _setting, shifts = recovery_case
     add_request(session, employee, period, period.start_date, shifts["3_NIGHT"])
     add_request(
-        session, employee, period, period.start_date + timedelta(days=2), shifts["FREE_EARLY"]
+        session, employee, period, period.start_date + timedelta(days=2), shifts["FREE_EARLY"], source="WEEKLY_DEFAULT"
     )
     session.commit()
     issues = precheck_context(load_context(session, period.id))["issues"]
@@ -293,3 +293,110 @@ def test_validator_rejects_unpermitted_auto_half_but_accepts_manual_half(recover
         context, assignments, assignment_sources={half_key: AssignmentSource.MANUAL}
     )
     assert not any("許可範囲外の半日出勤" in message for message in errors)
+
+
+@pytest.mark.parametrize("source", ["UI", "EXCEL"])
+@pytest.mark.parametrize("initial_post", [True, False])
+def test_requested_work_after_night_is_saved_with_warning(recovery_case, source, initial_post):
+    from shift_planner.models import ScheduleWarning
+
+    session, employee, period, setting, shifts = recovery_case
+    setting.paid_leave_target_units = 0
+    codes = (["POST_NIGHT", "FREE_EARLY", "3_NIGHT"] if initial_post
+             else ["3_NIGHT", "POST_NIGHT", "FREE_EARLY", "FREE_EARLY"])
+    for offset, code in enumerate(codes):
+        add_request(session, employee, period, period.start_date + timedelta(days=offset),
+                    shifts[code], source=source)
+    session.commit()
+    context = load_context(session, period.id)
+    checked = precheck_context(context)
+    assert not checked["issues"]
+    assert any("勤務希望を優先" in w["message"] for w in checked["warnings"])
+    result = generate_schedule(period.id, time_limit_seconds=5)
+    assert "version" in result, result
+    version_id = result["version"]["id"]
+    assert validate_version(version_id) == []
+    warnings = session.scalars(select(ScheduleWarning).where(
+        ScheduleWarning.version_id == version_id,
+        ScheduleWarning.code == "NIGHT_RECOVERY_REQUEST_OVERRIDE",
+    )).all()
+    assert len(warnings) == 2
+    assert not employee.can_after_night_work
+
+
+def test_auto_night_cannot_create_recovery_override(recovery_case):
+    session, employee, period, _, shifts = recovery_case
+    session.add(StaffingGroupRule(
+        name="夜勤", scope=RuleScope.DATE, target_date=period.start_date, min_count=1,
+        members=[StaffingGroupRuleMember(shift_type_id=shifts["3_NIGHT"].id)],
+    ))
+    add_request(session, employee, period, period.start_date + timedelta(days=2), shifts["FREE_EARLY"])
+    session.commit()
+    context = load_context(session, period.id)
+    assert solve_context(context, phase=5, time_limit_seconds=5).status == SolverStatus.INFEASIBLE
+    assignments = {
+        (employee.id, day): shifts[code].id
+        for day, code in zip(context.dates, ["3_NIGHT", "POST_NIGHT", "FREE_EARLY", "REST"], strict=True)
+    }
+    errors, _ = validate_assignment_map(context, assignments)
+    assert any("夜勤後休息" in message for message in errors)
+
+
+def test_requested_night_after_initial_post_keeps_mandatory_successor(recovery_case):
+    session, employee, period, _, shifts = recovery_case
+    add_request(session, employee, period, period.start_date, shifts["POST_NIGHT"])
+    add_request(session, employee, period, period.start_date + timedelta(days=1), shifts["3_NIGHT"])
+    session.commit()
+    context = load_context(session, period.id)
+    result = solve_context(context, phase=5, time_limit_seconds=5)
+    assert result.assignments[employee.id, context.dates[2]] == shifts["3_NIGHT"].successor_day1_id
+    errors, warnings = validate_assignment_map(context, result.assignments)
+    assert not errors
+    assert any(w["code"] == "NIGHT_RECOVERY_REQUEST_OVERRIDE" for w in warnings)
+
+
+def test_diagnosis_checks_night_limit_without_changing_generation(recovery_case):
+    from shift_planner.services.diagnostics import diagnose_infeasible
+
+    session, employee, period, _, shifts = recovery_case
+    employee.night_max = 0
+    session.add(StaffingGroupRule(
+        name="夜勤", scope=RuleScope.DATE, target_date=period.start_date, min_count=1,
+        members=[StaffingGroupRuleMember(shift_type_id=shifts["3_NIGHT"].id)],
+    ))
+    add_request(session, employee, period, period.end_date, shifts["FREE_EARLY"])
+    session.commit()
+    context = load_context(session, period.id)
+    result = diagnose_infeasible(period.id, snapshot=context, time_limit_seconds=10)
+    check = next(x for x in result["checked_constraints"] if x["type"] == "NIGHT_LIMIT_CHECK")
+    assert check["status"] == "VERIFIED"
+    assert check["changes"] == [{
+        "employee_id": employee.id, "employee_name": employee.name, "before": 0, "after": 1,
+    }]
+    assert employee.night_max == 0
+    assert employee not in session.dirty
+    assert solve_context(context, phase=5, time_limit_seconds=3).status == SolverStatus.INFEASIBLE
+
+
+@pytest.mark.parametrize("status,expected", [
+    (SolverStatus.INFEASIBLE, "INFEASIBLE"),
+    (SolverStatus.UNKNOWN_TIMEOUT, "UNCONFIRMED"),
+    (SolverStatus.FEASIBLE_TIMEOUT, "UNCONFIRMED"),
+])
+def test_night_limit_diagnosis_requires_valid_solution(recovery_case, monkeypatch, status, expected):
+    import time
+    from types import SimpleNamespace
+    from shift_planner.services import diagnostics
+
+    session, employee, period, _, shifts = recovery_case
+    add_request(session, employee, period, period.start_date, shifts["3_NIGHT"])
+    session.commit()
+    context = load_context(session, period.id)
+    monkeypatch.setattr(diagnostics, "solve_context", lambda *a, **kw: SimpleNamespace(
+        status=status, assignments={}, extra_early=set(),
+    ))
+    monkeypatch.setattr(diagnostics, "validate_assignment_map", lambda *a: (["invalid"], []))
+    check = diagnostics._night_limit_check(context, time.monotonic(), 30)
+    assert check["status"] == expected
+    assert not check["changes"]
+    assert employee.night_max == 1

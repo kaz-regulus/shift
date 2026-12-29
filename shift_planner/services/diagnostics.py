@@ -4,14 +4,15 @@ import itertools
 import math
 import time
 from collections import Counter
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 from typing import Any
 
 from shift_planner.db import get_session
-from shift_planner.domain import RequestType, SolverStatus
+from shift_planner.domain import RequestType, ShiftCategory, SolverStatus
 from shift_planner.services.period_settings import ensure_period_employee_settings
-from shift_planner.services.search_control import active_search, publish, publish_repair
+from shift_planner.services.search_control import active_search, publish, publish_finding, publish_repair
 from shift_planner.services.precheck import precheck_context, suggestions_from_precheck
 from shift_planner.services.restrictions import is_shift_allowed
 from shift_planner.services.scheduling_context import (
@@ -20,7 +21,7 @@ from shift_planner.services.scheduling_context import (
     part_replacement_sources,
 )
 from shift_planner.services.simultaneous_staffing import staffing_candidate, saturated_staffing, simultaneous_staffing_summary
-from shift_planner.services.solver import solve_context
+from shift_planner.services.solver import solve_context, staffing_count_bounds
 from shift_planner.services.diagnostic_repairs import PAID_REQUEST, changed_context, probe_repairs
 from shift_planner.services.validator import validate_assignment_map
 
@@ -166,6 +167,14 @@ def _explicit_request_conflict_diagnostic(
     ):
         return [], [], checked, _remaining_seconds(started, limit_seconds) <= 1
 
+    def show_verified_scope(keys):
+        days = [key[1] for key in keys]
+        publish(
+            stage="競合する勤務希望を絞り込み中",
+            finding=f"{min(days)}〜{max(days)}の明示希望{len(keys)}件を診断上だけ外すと生成できました。希望は変更していません。",
+        )
+
+    show_verified_scope(explicit_keys)
     # The whole explicit set is now proven to participate in the conflict. Probe
     # calendar blocks next so the UI can point to a concrete period instead of
     # returning only a timeout message.
@@ -197,12 +206,12 @@ def _explicit_request_conflict_diagnostic(
                 f"明示希望{len(window_keys)}件を診断上だけ外した場合の生成可否を確認"
             ),
         })
-        return _run_probe(
-            probe_context,
-            started=started,
-            limit_seconds=limit_seconds,
-            seconds=8,
+        feasible = _run_probe(
+            probe_context, started=started, limit_seconds=limit_seconds, seconds=8,
         )
+        if feasible:
+            show_verified_scope(window_keys)
+        return feasible
 
     verified_window: list[date] | None = None
     for window in windows:
@@ -254,6 +263,7 @@ def _explicit_request_conflict_diagnostic(
                 seconds=6,
             ):
                 verified_keys = trial_keys
+                show_verified_scope(verified_keys)
 
     conflict_rows = explicit
     scope_message = "明示希望をすべて外すと生成可能になることを確認しました。"
@@ -283,12 +293,12 @@ def _explicit_request_conflict_diagnostic(
         "severity": "ERROR",
         "confidence": confidence,
         "category": "強い候補",
-        "title": "複数の勤務希望が期間全体の制約と競合しています",
+        "title": "勤務希望と期間全体の制約が競合しています",
         "message": (
             f"{scope_message} 競合する制約の種類までは特定できていません。"
         ),
         "request_conflicts": request_conflicts,
-        "suggestion": "表示した希望を複数件見直して再生成してください。希望は診断によって変更されていません。",
+        "suggestion": "表示した希望は確認候補です。変更が必要な件数は未確定です。希望は診断によって変更されていません。",
     }
     recommendation = {
         "code": "REVIEW_EXPLICIT_REQUEST_COMBINATION",
@@ -674,6 +684,7 @@ def _staffing_group_summary(
                 }
             )
 
+            publish_finding(diagnostic_issues[-1], recommendations[-1])
     return diagnostic_issues, recommendations, checked_constraints
 
 
@@ -690,6 +701,8 @@ def _group_relaxation_diagnostic(
         context, staffing_groups=[replace(group, min_count=0) for group in context.staffing_groups]
     )
     if _run_probe(no_group_context, started=started, limit_seconds=limit_seconds, seconds=10):
+        publish(finding="勤務グループの最低人数を診断上だけ外すと生成できました。",
+                stage="日別の勤務グループ人数を確認中")
         relaxation_candidates, candidate_timed_out = _single_group_relaxation_candidates(
             context,
             started=started,
@@ -805,6 +818,7 @@ def _single_group_relaxation_candidates(
                 ),
             }
         )
+        publish(relaxation_candidates=candidates.copy())
     return candidates, _remaining_seconds(started, limit_seconds) <= 1
 
 
@@ -856,7 +870,7 @@ def _precheck_message(issue: dict[str, Any]) -> str:
             f"{employee_name}の{issue.get('target_date')}の明け希望は、前月確定版の前日夜勤と一致しません。"
         )
     if code == "NIGHT_MAX_TOTAL_SHORTAGE":
-        return (
+        return issue.get("message") or (
             f"必要な夜勤数{issue.get('required_count')}回に対して、夜勤最大回数の合計が"
             f"{issue.get('max_count')}回しかありません。"
         )
@@ -878,7 +892,7 @@ def _precheck_suggestion(issue: dict[str, Any]) -> str:
     if code == "START_POST_NIGHT_PREVIOUS_FINAL_CONFLICT":
         return "前月確定版または対象期間初日の明け希望を確認してください。"
     if code == "NIGHT_MAX_TOTAL_SHORTAGE":
-        return "夜勤可能職員の最大回数を増やすか、必要夜勤数を見直してください。"
+        return issue.get("suggestion") or "夜勤可能職員の配置を確認してください。"
     return str(issue.get("suggestion") or "該当設定を確認してください。")
 
 
@@ -891,6 +905,78 @@ def _precheck_recommendations(issues: list[dict[str, Any]]) -> list[dict[str, An
         }
         for issue in issues
     ]
+
+
+def _night_limit_check(context: Any, started: float, limit_seconds: float) -> dict[str, Any] | None:
+    """Try higher limits on detached copies and validate only the increases actually used."""
+    eligible = [e for e in context.employees if e.can_work_night and e.night_max < len(context.dates)]
+    if not eligible:
+        return None
+    shifts = context.shifts_by_id
+    night_ids = {sid for sid, shift in shifts.items() if shift.category == ShiftCategory.NIGHT}
+    requested = Counter(
+        employee_id for (employee_id, _), item in context.requests.items()
+        if item.request_type == RequestType.GENERIC_NIGHT or item.shift_type_id in night_ids
+    )
+    if not requested and not any(
+        count and sid in night_ids for (_, sid), (count, _) in staffing_count_bounds(context).items()
+    ) and not any(g.min_count and night_ids.intersection(g.member_shift_type_ids) for g in context.staffing_groups):
+        return None
+
+    last_proof = ""
+
+    def report(status: str, message: str, changes=None):
+        return {"type": "NIGHT_LIMIT_CHECK", "status": status, "message": last_proof + message,
+                "changes": changes or []}
+
+    original = {e.id: e.night_max for e in eligible}
+    trial = replace(context, employees=deepcopy(context.employees))
+    ceiling = len(context.dates)
+    # Reserve time for the existing request and staffing diagnostics.
+    budget = min(36.0, _remaining_seconds(started, limit_seconds) * 0.4)
+    deadline = time.monotonic() + budget
+    for index, increment in enumerate((1, 2, ceiling)):
+        remaining = deadline - time.monotonic()
+        if remaining < 0.5:
+            break
+        for employee in trial.employees:
+            if employee.id in original:
+                employee.night_max = min(ceiling, original[employee.id] + increment)
+        label = f"各職員＋{increment}回まで" if increment < ceiling else "上限なし"
+        publish(stage=f"夜勤上限を試算中（{label}）")
+        result = solve_context(
+            trial, phase=5, optimize=False,
+            diagnostic_night_limits=original if increment < ceiling else None,
+            time_limit_seconds=remaining / (3 - index),
+        )
+        if result.status == SolverStatus.INFEASIBLE:
+            if increment == ceiling:
+                return report("INFEASIBLE", "夜勤上限を外しても生成できません。ほかの条件も確認してください。")
+            last_proof = f"夜勤上限を各職員＋{increment}回まで増やしても生成できません。"
+            publish(finding=last_proof)
+        if not _is_feasible_status(result.status):
+            continue
+        counts = Counter(eid for (eid, _), sid in result.assignments.items() if sid in night_ids)
+        changes = []
+        for employee in trial.employees:
+            eid = employee.id
+            if eid not in original:
+                continue
+            employee.night_max = original[eid]
+            if counts[eid] > max(original[eid], requested[eid]):
+                employee.night_max = counts[eid]
+                changes.append({"employee_id": eid, "employee_name": employee.name,
+                                "before": original[eid], "after": counts[eid]})
+        if validate_assignment_map(trial, result.assignments, result.extra_early)[0]:
+            continue
+        if not changes:
+            return report("UNCHANGED", "夜勤上限を変更せずに生成可能な勤務表を確認しました。")
+        total = sum(row["after"] - row["before"] for row in changes)
+        return report("VERIFIED", (
+            f"以下の{len(changes)}名の夜勤上限を合計{total}回増やすと、診断時の勤務希望を維持して"
+            "生成できることを確認しました。設定は変更していません。"
+        ), changes)
+    return report("UNCONFIRMED", "診断時間内に夜勤上限の変更だけで生成できるか確認できませんでした。")
 
 
 def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapshot=None) -> dict[str, Any]:
@@ -930,7 +1016,12 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
         max(1.0, float(time_limit_seconds)),
         DIAGNOSTIC_TIME_LIMIT_SECONDS,
     )
+    publish(stage="事前検証中")
     precheck = precheck_context(context)
+    initial_issues = _precheck_diagnostic_issues(precheck["issues"])
+    publish(stage="勤務グループと日別の必要人数を確認中",
+            diagnostic_issues=initial_issues, warnings=precheck["warnings"],
+            recommendations=_precheck_recommendations(precheck["issues"]))
     structural_issues, structural_recommendations, checked_constraints = _staffing_group_summary(
         context
     )
@@ -939,8 +1030,49 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
     structural_recommendations = [*simultaneous_recommendations, *structural_recommendations]
     checked_constraints = [*simultaneous_checked, *checked_constraints]
 
-    publish(diagnostic_issues=[*_precheck_diagnostic_issues(precheck["issues"]), *structural_issues])
+    publish(stage="現在の条件で生成可否を確認中",
+            checked_constraints=checked_constraints.copy())
+    if not precheck["issues"] and not simultaneous_issues:
+        baseline_result = solve_context(
+            context,
+            phase=5,
+            time_limit_seconds=min(8.0, max(1.0, _remaining_seconds(started, limit_seconds))),
+            optimize=False,
+        )
+        if _is_feasible_status(baseline_result.status) and not validate_assignment_map(
+            context, baseline_result.assignments, baseline_result.extra_early
+        )[0]:
+            return {
+                "status": "FEASIBLE",
+                "suggestions": [],
+                "repair_options": [],
+                "diagnostic_stats": {},
+                "precheck_issues": [],
+                "warnings": precheck["warnings"],
+                "constraint_issues": precheck["constraint_issues"],
+                "ban_overrides": precheck["ban_overrides"],
+                "diagnostic_issues": [],
+                "recommendations": [
+                    {
+                        "code": "RETRY_GENERATION",
+                        "title": "自動生成を再実行する",
+                        "message": "現在の条件では実行可能解を確認できました。自動生成を再実行してください。",
+                    }
+                ],
+                "relaxation_candidates": [],
+                "checked_constraints": checked_constraints,
+                "timed_out": False,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "message": "現在の条件では生成可能です。自動生成を再実行してください。",
+            }
+
+    night_check = _night_limit_check(context, started, limit_seconds)
+    if night_check:
+        checked_constraints.append(night_check)
+        publish(checked_constraints=checked_constraints.copy(), finding="")
+
     if precheck["issues"] or simultaneous_issues:
+        publish(stage="修正案を検証中")
         legacy_suggestions = suggestions_from_precheck(precheck["issues"])
         recommendations = _precheck_recommendations(precheck["issues"])
         repairs, stats, timed_out = _verified_request_repairs(
@@ -967,39 +1099,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
             "message": "複数勤務の同時充足不足を検出しました。" if simultaneous_issues else "事前検証で生成不能の原因候補を検出しました。",
         }
 
-    baseline_result = solve_context(
-        context,
-        phase=5,
-        time_limit_seconds=min(8.0, max(1.0, _remaining_seconds(started, limit_seconds))),
-        optimize=False,
-    )
-    if _is_feasible_status(baseline_result.status) and not validate_assignment_map(
-        context, baseline_result.assignments, baseline_result.extra_early
-    )[0]:
-        return {
-            "status": "FEASIBLE",
-            "suggestions": [],
-            "repair_options": [],
-            "diagnostic_stats": {},
-            "precheck_issues": [],
-            "warnings": precheck["warnings"],
-            "constraint_issues": precheck["constraint_issues"],
-            "ban_overrides": precheck["ban_overrides"],
-            "diagnostic_issues": [],
-            "recommendations": [
-                {
-                    "code": "RETRY_GENERATION",
-                    "title": "自動生成を再実行する",
-                    "message": "現在の条件では実行可能解を確認できました。自動生成を再実行してください。",
-                }
-            ],
-            "relaxation_candidates": [],
-            "checked_constraints": checked_constraints,
-            "timed_out": False,
-            "elapsed_seconds": round(time.monotonic() - started, 3),
-            "message": "現在の条件では生成可能です。自動生成を再実行してください。",
-        }
-
+    publish(stage="勤務希望の競合を確認中")
     (
         request_issues,
         request_recommendations,
@@ -1012,7 +1112,10 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
     )
     checked_constraints.extend(request_checked)
     if request_issues:
-        publish(diagnostic_issues=[*structural_issues, *request_issues])
+        publish(stage="勤務希望の修正案を検証中", finding="",
+                diagnostic_issues=[*structural_issues, *request_issues],
+                recommendations=[*structural_recommendations, *request_recommendations],
+                checked_constraints=checked_constraints.copy())
         paid_repairs, paid_stats, _ = probe_repairs(
             context, started=started, limit=min(limit_seconds, 180.0),
         )
@@ -1067,6 +1170,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
             ),
         }
 
+    publish(stage="遅F補充を確認中", checked_constraints=checked_constraints.copy())
     (
         replacement_issues,
         replacement_recommendations,
@@ -1100,6 +1204,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
             "message": "③/④不在日の遅F補充に関する生成不能原因を検出しました。",
         }
 
+    publish(stage="勤務グループ人数を試算中", checked_constraints=checked_constraints.copy())
     (
         relaxation_issues,
         relaxation_recommendations,
@@ -1133,6 +1238,7 @@ def diagnose_infeasible(period_id: str, *, time_limit_seconds: int = 300, snapsh
             "message": "構造診断で生成不能の原因候補を検出しました。",
         }
 
+    publish(stage="勤務希望の修正案を検証中")
     repair_options, diagnostic_stats, timed_out = _verified_request_repairs(
         context,
         started=started,

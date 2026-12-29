@@ -86,3 +86,54 @@ def test_diagnostic_progress_before_completion(client, simple_period, monkeypatc
     finally:
         resume.set()
     assert client.get(path).status_code == 404
+
+
+def test_diagnostic_findings_accumulate_before_repair_search_finishes(client, simple_period, monkeypatch):
+    from threading import Event
+
+    from shift_planner.services import diagnostics
+
+    entered, advance, checking, finish = (Event() for _ in range(4))
+    original = diagnostics.precheck_context
+
+    def precheck(context):
+        result = original(context)
+        result["issues"].append({"code": "TEST", "message": "事前検証の結果"})
+        result["warnings"].append({"message": "注意事項"})
+        return result
+
+    def night_check(*args):
+        entered.set()
+        assert advance.wait(10)
+        return {"type": "NIGHT_LIMIT_CHECK", "message": "試算結果"}
+
+    def repairs(*args, **kwargs):
+        checking.set()
+        assert finish.wait(10)
+        return [], {}, False
+
+    monkeypatch.setattr(diagnostics, "precheck_context", precheck)
+    monkeypatch.setattr(diagnostics, "_night_limit_check", night_check)
+    monkeypatch.setattr(diagnostics, "_verified_request_repairs", repairs)
+    key = client.post(f"/api/periods/{simple_period}/diagnostic-jobs").get_json()["job_id"]
+    path = f"/api/diagnostic-jobs/{key}"
+    try:
+        assert entered.wait(8)
+        first = client.get(path).get_json()
+        assert not first.get("done")
+        assert first["diagnostic_issues"][0]["message"] == "事前検証の結果"
+        assert first["warnings"][-1]["message"] == "注意事項"
+        advance.set()
+        assert checking.wait(8)
+        second = client.get(path).get_json()
+        assert not second.get("done")
+        assert second["diagnostic_issues"] == first["diagnostic_issues"]
+        assert second["checked_constraints"][-1]["message"] == "試算結果"
+        finish.set()
+        final = wait_for(client, path, lambda data: data.get("done"))
+        assert final["checked_constraints"] == second["checked_constraints"]
+        assert final["diagnostic_issues"] == first["diagnostic_issues"]
+    finally:
+        advance.set()
+        finish.set()
+        client.delete(path)
