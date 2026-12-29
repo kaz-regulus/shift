@@ -220,6 +220,8 @@ def apply_employee_batch(
 
     for employee_id in delete_ids:
         session.delete(existing[employee_id])
+    # Autoflush is disabled. Include pending settings in the missing-row check.
+    session.flush()
     for period in periods:
         ensure_period_employee_settings(session, period.id)
     if commit:
