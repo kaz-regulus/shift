@@ -42,3 +42,13 @@ def publish_repair(option):
     control = active_search.get()
     if control:
         publish(repair_options=[*control.preview.get("repair_options", []), option][:3])
+
+
+def publish_finding(issue, recommendation=None):
+    """Keep earlier findings visible while later checks are running."""
+    control = active_search.get()
+    if control:
+        items = {"diagnostic_issues": [*control.preview.get("diagnostic_issues", []), issue]}
+        if recommendation:
+            items["recommendations"] = [*control.preview.get("recommendations", []), recommendation]
+        publish(**items)
