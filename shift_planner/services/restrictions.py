@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from shift_planner.domain import EmploymentType, Floor, RequestType, ShiftCategory
@@ -307,3 +307,40 @@ def is_shift_allowed(
         ignore_employee_bans=ignore_employee_bans,
         ignore_floor_restriction=ignore_floor_restriction,
     )
+
+
+def requested_recovery_work(context: Any, employee_id: str, day: date) -> set[str]:
+    """Only explicitly requested work can override a recovery day."""
+    request = context.requests.get((employee_id, day))
+    if not request or request.source not in EXPLICIT_REQUEST_SOURCES:
+        return set()
+    if request.request_type == RequestType.GENERIC_NIGHT:
+        return {s.id for s in context.shifts if s.category == ShiftCategory.NIGHT}
+    if is_explicit_shift_request(request):
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if shift and shift.category not in SYSTEM_CATEGORIES and shift.category != ShiftCategory.ABSENCE:
+            return {shift.id}
+    return set()
+
+
+def recovery_override_ids(context: Any, employee_id: str, day: date) -> set[str]:
+    """Do not schedule an optional night that would create a recovery violation."""
+    work = requested_recovery_work(context, employee_id, day)
+    if not work:
+        return set()
+    night = day - timedelta(days=2)
+    if night < context.period.start_date:
+        return work
+    for when, category in ((night, ShiftCategory.NIGHT), (night + timedelta(days=1), ShiftCategory.POST_NIGHT)):
+        key = (employee_id, when)
+        request = context.requests.get(key)
+        if request and request.source in EXPLICIT_REQUEST_SOURCES:
+            if category == ShiftCategory.NIGHT and request.request_type == RequestType.GENERIC_NIGHT:
+                return work
+            shift = context.shifts_by_id.get(request.shift_type_id)
+            if is_explicit_shift_request(request) and shift and shift.category == category:
+                return work
+        fixed = context.shifts_by_id.get(context.fixed_assignments.get(key))
+        if fixed and fixed.category == category:
+            return work
+    return set()

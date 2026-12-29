@@ -6,8 +6,9 @@ from typing import Any
 
 from shift_planner.domain import EmploymentType, RequestType, ShiftCategory
 from shift_planner.models import Employee
-from shift_planner.services.restrictions import is_explicit_shift_request, shift_restriction_reasons
+from shift_planner.services.restrictions import is_explicit_shift_request, requested_recovery_work, shift_restriction_reasons
 from shift_planner.services.scheduling_context import SchedulingContext, start_post_night_requests
+from shift_planner.services.search_control import publish_finding
 from shift_planner.services.solver import (
     _eligible_shift,
     _ordinary_day_check,
@@ -139,14 +140,14 @@ def _employee_domains(
     if previous and previous.shift_type.category == ShiftCategory.NIGHT:
         if previous.shift_type.successor_day1_id:
             boundary[start] = previous.shift_type.successor_day1_id
-    if previous and previous.is_after_night_work and rest:
+    if previous and previous.is_after_night_work and rest and not requested_recovery_work(context, employee.id, start):
         boundary[start] = rest.id
     if not context.has_previous_final_version:
         initial_post = start_post_night_requests(context).get((employee.id, start))
         if initial_post:
             boundary[start] = initial_post
     if before and before.shift_type.category == ShiftCategory.NIGHT and rest and paid:
-        restrict(start, {rest.id, paid.id}, "前期間の夜勤に伴う休み・有休")
+        restrict(start, {rest.id, paid.id} | requested_recovery_work(context, employee.id, start), "前期間の夜勤に伴う休み・有休")
     for day, shift_id in boundary.items():
         restrict(day, {shift_id}, "前期間の夜勤・初日の明け希望による固定")
         if shift_id in shifts and shifts[shift_id].category == ShiftCategory.POST_NIGHT:
@@ -300,4 +301,5 @@ def simultaneous_staffing_summary(
             "勤務グループ人数を下げるだけでは、この勤務区分別必要人数の不足は解消しません。"
             "単日の不足を解消しても、期間全体で生成できるかは再検証が必要です。",
         })
+        publish_finding(issues[-1], recommendations[-1])
     return issues, recommendations, checked

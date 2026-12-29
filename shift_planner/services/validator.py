@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from shift_planner.db import get_session
 from shift_planner.domain import AssignmentSource, EmploymentType, RequestType, ShiftCategory
-from shift_planner.models import ScheduleVersion
+from shift_planner.models import Employee, ScheduleVersion
 from shift_planner.services.half_day_policy import (
     AUTO_HALF_HOLIDAY_CODES,
     MAX_HALF_HOLIDAY_ASSIGNMENTS,
@@ -22,6 +22,8 @@ from shift_planner.services.request_day_shifts import (
 )
 from shift_planner.services.request_staffing import request_only_staffing_minimums
 from shift_planner.services.restrictions import (
+    requested_recovery_work,
+    recovery_override_ids,
     is_explicit_shift_request,
     is_sequence_banned,
     is_shift_allowed,
@@ -49,6 +51,84 @@ def _group_credited_shift_ids_by_date(context: Any) -> dict[date, set[str]]:
             if credited_id:
                 credited_by_date[group.target_date].add(credited_id)
     return credited_by_date
+
+
+def _validate_night_recovery(
+    context: Any,
+    employee: Employee,
+    employee_assignments: dict[date, str],
+    boundary_post_nights: dict[tuple[str, date], str],
+    errors: list[str],
+    warnings: list[dict[str, Any]],
+) -> None:
+    shifts = context.shifts_by_id
+
+    def recovery_warning(day: date, reason: str) -> None:
+        symbol = shifts[employee_assignments[day]].symbol
+        warnings.append({
+            "code": "NIGHT_RECOVERY_REQUEST_OVERRIDE",
+            "employee_id": employee.id,
+            "target_date": day,
+            "message": f"{employee.name} {day}「{symbol}」は{reason}と競合します。勤務希望を優先しました。",
+        })
+
+    def check_recovery(day: date, *, previous_period: bool = False) -> None:
+        if day not in employee_assignments:
+            return
+        work = shifts[employee_assignments[day]]
+        if work.category in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}:
+            return
+        explicit = work.id in recovery_override_ids(context, employee.id, day)
+        request = context.requests.get((employee.id, day))
+        permitted = not previous_period and employee.can_after_night_work and (
+            work.category == ShiftCategory.EARLY or (
+                request and request.request_type == RequestType.SHIFT
+                and request.shift_type_id == work.id
+                and work.category in {ShiftCategory.DAY, ShiftCategory.LATE}
+            )
+        )
+        if not permitted:
+            if not explicit:
+                reason = "前期間の夜勤2日後は公休または有休が必要です" if previous_period else "夜勤後休息が不正です"
+                errors.append(f"{employee.name} {day}の{reason}")
+                return
+            recovery_warning(day, "明け翌日の休息条件")
+        if explicit and work.category == ShiftCategory.NIGHT:
+            return  # The new night has its own mandatory successor.
+        following = day + timedelta(days=1)
+        if following in employee_assignments:
+            next_shift = shifts[employee_assignments[following]]
+            if next_shift.category != ShiftCategory.REST:
+                if explicit and next_shift.id in requested_recovery_work(context, employee.id, following):
+                    recovery_warning(following, "明け翌日出勤後の公休条件")
+                else:
+                    errors.append(f"{employee.name}の明け出勤後が公休ではありません")
+
+    for target_date, shift_id in employee_assignments.items():
+        shift = shifts[shift_id]
+        if shift.category != ShiftCategory.NIGHT:
+            continue
+        day1 = target_date + timedelta(days=1)
+        day2 = target_date + timedelta(days=2)
+        if (
+            day1 in employee_assignments
+            and shift.successor_day1_id
+            and employee_assignments[day1] != shift.successor_day1_id
+        ):
+            errors.append(f"{employee.name}の{day1.isoformat()}が正しい明け勤務ではありません")
+        check_recovery(day2)
+
+    start = context.period.start_date
+    previous_night = context.previous_assignments.get((employee.id, start - timedelta(days=2)))
+    if previous_night and previous_night.shift_type.category == ShiftCategory.NIGHT:
+        check_recovery(start, previous_period=True)
+    previous = context.previous_assignments.get((employee.id, start - timedelta(days=1)))
+    if previous and previous.is_after_night_work and start in employee_assignments:
+        if employee_assignments[start] in requested_recovery_work(context, employee.id, start):
+            recovery_warning(start, "前期間の明け翌日出勤後の公休条件")
+    boundary_shift_id = boundary_post_nights.get((employee.id, start))
+    if boundary_shift_id and employee_assignments.get(start) == boundary_shift_id:
+        check_recovery(start + timedelta(days=1))
 
 
 def validate_assignment_map(
@@ -395,84 +475,9 @@ def validate_assignment_map(
                 else:
                     non_work_dates = []
 
-        for target_date, shift_id in employee_assignments.items():
-            shift = shifts[shift_id]
-            if shift.category != ShiftCategory.NIGHT:
-                continue
-            day1 = target_date + timedelta(days=1)
-            day2 = target_date + timedelta(days=2)
-            day3 = target_date + timedelta(days=3)
-            if (
-                day1 in employee_assignments
-                and shift.successor_day1_id
-                and employee_assignments[day1] != shift.successor_day1_id
-            ):
-                errors.append(f"{employee.name}の{day1.isoformat()}が正しい明け勤務ではありません")
-            if day2 in employee_assignments:
-                day2_shift = shifts[employee_assignments[day2]]
-                if day2_shift.category in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}:
-                    continue
-                request_item = context.requests.get((employee.id, day2))
-                allowed_requested = (
-                    employee.can_after_night_work
-                    and request_item is not None
-                    and request_item.request_type == RequestType.SHIFT
-                    and day2_shift.category
-                    in {ShiftCategory.EARLY, ShiftCategory.DAY, ShiftCategory.LATE}
-                )
-                allowed_relief = (
-                    employee.can_after_night_work
-                    and day2_shift.category == ShiftCategory.EARLY
-                )
-                if not (allowed_requested or allowed_relief):
-                    errors.append(f"{employee.name}の夜勤後休息が不正です")
-                elif (
-                    day3 in employee_assignments
-                    and shifts[employee_assignments[day3]].category != ShiftCategory.REST
-                ):
-                    errors.append(f"{employee.name}の明け出勤後が公休ではありません")
-
-        previous_night = context.previous_assignments.get(
-            (employee.id, context.period.start_date - timedelta(days=2))
+        _validate_night_recovery(
+            context, employee, employee_assignments, boundary_post_nights, errors, warnings,
         )
-        start_shift = shifts.get(employee_assignments.get(context.period.start_date))
-        if (
-            previous_night
-            and previous_night.shift_type.category == ShiftCategory.NIGHT
-            and start_shift
-            and start_shift.category not in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}
-        ):
-            errors.append(
-                f"{employee.name} {context.period.start_date.isoformat()}: "
-                "前期間の夜勤2日後は公休または有休が必要です"
-            )
-
-        boundary_shift_id = boundary_post_nights.get((employee.id, context.period.start_date))
-        if boundary_shift_id and employee_assignments.get(context.period.start_date) == boundary_shift_id:
-            day2 = context.period.start_date + timedelta(days=1)
-            day3 = context.period.start_date + timedelta(days=2)
-            if day2 in employee_assignments:
-                day2_shift = shifts[employee_assignments[day2]]
-                if day2_shift.category not in {ShiftCategory.REST, ShiftCategory.PAID_LEAVE}:
-                    request_item = context.requests.get((employee.id, day2))
-                    allowed_requested = (
-                        employee.can_after_night_work
-                        and request_item is not None
-                        and request_item.request_type == RequestType.SHIFT
-                        and day2_shift.category
-                        in {ShiftCategory.EARLY, ShiftCategory.DAY, ShiftCategory.LATE}
-                    )
-                    allowed_relief = (
-                        employee.can_after_night_work
-                        and day2_shift.category == ShiftCategory.EARLY
-                    )
-                    if not (allowed_requested or allowed_relief):
-                        errors.append(f"{employee.name}の明け翌日の勤務が不正です")
-                    elif (
-                        day3 in employee_assignments
-                        and shifts[employee_assignments[day3]].category != ShiftCategory.REST
-                    ):
-                        errors.append(f"{employee.name}の明け出勤後が公休ではありません")
 
     warnings.extend(schedule_warnings(context))
     fixed = fixed_staffing(context)

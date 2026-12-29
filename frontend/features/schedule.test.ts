@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Assignment, Employee, ShiftType } from "../core/types";
 import {
   buildDailyShiftCounts,
+  ScheduleFeature,
   buildExternalNightLeaderTopRow,
   buildShiftSummary,
   employeeAvailableOnDate,
@@ -662,4 +663,40 @@ describe("request highlights", () => {
       )
     ).toBe(true);
   });
+});
+
+it("shows diagnostic findings while the job is still running", async () => {
+  vi.useFakeTimers();
+  const ids = ["schedule-results", "toggle-results", "warning-list", "diagnose-schedule",
+    "diagnose-status", "diagnosis-stale", "generation-relaxation-panel",
+    "generation-relaxation-list", "generation-relaxation-submit"];
+  document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join("");
+  const first = { stage: "夜勤上限を試算中", warnings: [{ message: "明けの警告" }] };
+  const next = { ...first, checked_constraints: [{ type: "NIGHT_LIMIT_CHECK", message: "試算結果" }] };
+  const responses = [{ job_id: "job" }, first, next, { ...next, done: true }];
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => responses.shift() })));
+  try {
+    const feature = Object.assign(Object.create(ScheduleFeature.prototype), {
+      period: { id: "period" }, diagnosticEpoch: 0, diagnosticId: ""
+    });
+    const pending = feature.diagnoseStructured();
+    const list = document.getElementById("warning-list")!;
+    const status = document.getElementById("diagnose-status")!;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list.textContent).toContain("明けの警告");
+    expect(list.textContent).not.toContain("試算結果");
+    expect(status.textContent).toContain("夜勤上限を試算中");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(status.textContent).not.toContain("診断完了");
+    expect(list.textContent).toContain("明けの警告");
+    expect(list.textContent).toContain("試算結果");
+    await vi.advanceTimersByTimeAsync(500);
+    await pending;
+    expect(status.textContent).toContain("診断完了");
+    expect(list.textContent).toContain("試算結果");
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    document.body.replaceChildren();
+  }
 });

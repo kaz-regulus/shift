@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shift_planner.domain import EmploymentType, RequestType, ShiftCategory
+from shift_planner.domain import RequestType, ShiftCategory
 from shift_planner.models import (
     Employee,
     PeriodEmployeeSetting,
@@ -24,9 +24,10 @@ from shift_planner.services.half_day_policy import (
 from shift_planner.services.holiday_policy import enforces_holiday_target
 from shift_planner.services.period_settings import ensure_period_employee_settings
 from shift_planner.services.simultaneous_staffing import saturated_staffing, staffing_candidate
-from shift_planner.services.solver import staffing_count_bounds
+from shift_planner.services.solver import night_recovery_shift_ids, staffing_count_bounds
 from shift_planner.services.staffing_overrides import staffing_warnings
 from shift_planner.services.restrictions import (
+    requested_recovery_work,
     is_explicit_shift_request,
     is_sequence_banned,
     is_shift_allowed,
@@ -172,6 +173,45 @@ def _is_rest_request(context: SchedulingContext, request: ShiftRequest | None) -
         return False
     shift = context.shifts_by_id.get(request.shift_type_id)
     return bool(shift and shift.category == ShiftCategory.REST)
+
+
+def _start_post_night_issue(
+    context: SchedulingContext, employee: Employee, post: ShiftType,
+) -> dict[str, Any] | None:
+    start = context.period.start_date
+    following = start + timedelta(days=1)
+    request = context.requests.get((employee.id, following))
+    if not request or request.request_type not in {RequestType.SHIFT, RequestType.GENERIC_NIGHT}:
+        return None
+    label = _request_label(context, request)
+    if request.shift_type_id not in night_recovery_shift_ids(context, employee, following, phase=5, include_requests=False):
+        conflict = following
+        reason = f"明け翌日の{following}に{label}は配置できません。"
+        suggestion = f"{following}の希望を公休または有休にできるか確認してください。"
+        code = "START_POST_NIGHT_RECOVERY_CONFLICT"
+    else:
+        shift = context.shifts_by_id.get(request.shift_type_id)
+        if not shift or shift.category not in {ShiftCategory.EARLY, ShiftCategory.DAY, ShiftCategory.LATE}:
+            return None
+        conflict = following + timedelta(days=1)
+        next_request = context.requests.get((employee.id, conflict))
+        if not next_request or _is_rest_request(context, next_request):
+            return None
+        reason = (
+            f"明け翌日の{following}に{label}を入れると{conflict}は公休必須ですが、"
+            f"{_request_label(context, next_request)}が入力されています。"
+        )
+        suggestion = f"{following}の出勤希望または{conflict}の希望と、公休数を確認してください。"
+        code = "START_POST_NIGHT_WORK_REST_CONFLICT"
+    return {
+        "code": code, "severity": "ERROR",
+        "employee_id": employee.id, "employee_name": employee.name,
+        "target_date": start.isoformat(), "conflict_date": conflict.isoformat(),
+        "shift_type_id": post.id, "shift_symbol": post.symbol,
+        "restriction_type": "初日の明け後の勤務", "reason": reason,
+        "message": f"{employee.name} {start}「{post.symbol}」の後の希望が競合しています。{reason}",
+        "suggestion": suggestion,
+    }
 
 
 def night_request_chain_issues(context: SchedulingContext) -> list[dict[str, Any]]:
@@ -336,6 +376,10 @@ def night_request_chain_issues(context: SchedulingContext) -> list[dict[str, Any
                     )
 
         if shift.category == ShiftCategory.POST_NIGHT:
+            if target_date == context.period.start_date and not context.has_previous_final_version:
+                issue = _start_post_night_issue(context, employee, shift)
+                if issue:
+                    issues.append(issue)
             previous_date = target_date - timedelta(days=1)
             matching_nights = [
                 candidate
@@ -596,7 +640,30 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
     warnings = staffing_warnings(context)
     request_issues, ban_overrides = requested_shift_constraint_issues(context)
     issues.extend(request_issues)
-    issues.extend(night_request_chain_issues(context))
+    for issue in night_request_chain_issues(context):
+        code = issue["code"]
+        if code in {
+            "START_POST_NIGHT_RECOVERY_CONFLICT", "NIGHT_DAY2_REQUEST_CONFLICT",
+            "START_POST_NIGHT_WORK_REST_CONFLICT", "AFTER_NIGHT_WORK_DAY3_REQUEST_CONFLICT",
+        }:
+            day = date.fromisoformat(issue["conflict_date"])
+            employee_id = issue["employee_id"]
+            needs_previous = code in {
+                "START_POST_NIGHT_WORK_REST_CONFLICT", "AFTER_NIGHT_WORK_DAY3_REQUEST_CONFLICT",
+            }
+            if requested_recovery_work(context, employee_id, day) and (
+                not needs_previous or requested_recovery_work(context, employee_id, day - timedelta(days=1))
+            ):
+                label = _request_label(context, context.requests[employee_id, day])
+                rule = "明け翌日出勤後の公休条件" if needs_previous else "明け翌日の休息条件"
+                message = f"{issue['employee_name']} {day}の{label}は{rule}と競合します。勤務希望を優先します。"
+                warnings.append({
+                    **issue, "severity": "WARNING",
+                    "message": message, "reason": message,
+                    "suggestion": "勤務間の休息を確認してください。",
+                })
+                continue
+        issues.append(issue)
     issues.extend(fixed_sequence_constraint_issues(context))
     warnings.extend(ban_overrides)
     fixed_holidays = fixed_holiday_units_by_employee(context)
@@ -790,17 +857,26 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
         if shifts_by_id[shift_id].category == ShiftCategory.NIGHT
     )
     requested_nights: dict[str, int] = defaultdict(int)
-    for (employee_id, _), request in context.requests.items():
+    blocked_nights: dict[str, int] = defaultdict(int)
+    for (employee_id, day), request in context.requests.items():
+        if day not in context.dates:
+            continue
         shift = context.shifts_by_id.get(request.shift_type_id)
         if request.request_type == RequestType.GENERIC_NIGHT or (
             shift and shift.category == ShiftCategory.NIGHT
         ):
             requested_nights[employee_id] += 1
-    night_max_total = sum(
-        max(employee.night_max, requested_nights[employee.id])
-        for employee in context.employees
-        if employee.can_work_night and not employee.excluded_from_staffing_count
-    )
+        elif request.request_type in {RequestType.OFF, RequestType.PAID_LEAVE} or shift:
+            blocked_nights[employee_id] += 1
+
+    # This is an upper bound. Night succession and other restrictions can lower it further.
+    configured_total = night_max_total = 0
+    for employee in context.employees:
+        if not employee.can_work_night or employee.excluded_from_staffing_count:
+            continue
+        maximum = max(employee.night_max, requested_nights[employee.id])
+        configured_total += maximum
+        night_max_total += min(maximum, len(context.dates) - blocked_nights[employee.id])
     if required_nights and night_max_total < required_nights:
         issues.append(
             {
@@ -810,9 +886,10 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 "max_count": night_max_total,
                 "message": (
                     f"必要な夜勤数{required_nights}回に対して、"
-                    f"夜勤最大回数の合計が{night_max_total}回しかありません。"
+                    f"夜勤上限合計は{configured_total}回、希望を守ると最大{night_max_total}回です。"
+                    f"少なくとも{required_nights - night_max_total}回不足しています。"
                 ),
-                "suggestion": f"夜勤最大回数の合計を{required_nights}回以上に変更",
+                "suggestion": f"夜勤に入れる職員の応援や配置を確認し、{required_nights}回分を確保してください。",
             }
         )
     elif required_nights and night_max_total == required_nights:
@@ -823,7 +900,7 @@ def precheck_context(context: SchedulingContext) -> dict[str, list[dict[str, Any
                 "required_count": required_nights,
                 "max_count": night_max_total,
                 "message": (
-                    f"必要な夜勤数と夜勤最大回数の合計がどちらも{required_nights}回です。"
+                    f"必要な夜勤数と希望を考慮した夜勤上限がどちらも{required_nights}回です。"
                     "1回も余裕がないため、他条件と組み合わさると生成が難しくなります。"
                 ),
             }
@@ -1019,8 +1096,8 @@ def suggestions_from_precheck(issues: list[dict[str, Any]]) -> list[dict[str, An
         if issue.get("code") == "NIGHT_MAX_TOTAL_SHORTAGE":
             suggestions.append(
                 {
-                    "verified": True,
-                    "message": "夜勤最大回数の合計を必要夜勤数以上に変更してください。",
+                    "verified": False,
+                    "message": issue["suggestion"],
                     "changes": [
                         {
                             "employee_id": "",

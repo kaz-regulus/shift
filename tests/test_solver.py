@@ -2620,3 +2620,53 @@ def test_half_holiday_request_limit_is_precheck_error(
             and issue["employee_id"] == employee.id
             for issue in precheck["issues"]
         )
+
+
+def test_initial_post_night_recovery_conflicts(app: Flask, simple_period: str) -> None:
+    with app.app_context():
+        context = load_context(get_session(), simple_period)
+        employee = context.employees[0]
+        post = context.shifts_by_code["POST_NIGHT"]
+        early = next(s for s in context.shifts if s.category == ShiftCategory.EARLY)
+        night = next(s for s in context.shifts if s.category == ShiftCategory.NIGHT)
+        for day, shift in zip(context.dates[:3], [post, early, night], strict=True):
+            context.requests[employee.id, day] = ShiftRequest(
+                period_id=simple_period, employee_id=employee.id, target_date=day,
+                request_type=RequestType.SHIFT, shift_type_id=shift.id, source="UI",
+            )
+
+        def conflicts():
+            return [i for i in precheck_context(context)["warnings"]
+                    if i["code"].startswith("START_POST_NIGHT")]
+
+        employee.can_after_night_work = False
+        assert conflicts()[0]["code"] == "START_POST_NIGHT_RECOVERY_CONFLICT"
+        employee.can_after_night_work = True
+        issue = conflicts()[0]
+        assert issue["code"] == "START_POST_NIGHT_WORK_REST_CONFLICT"
+        assert issue["conflict_date"] == context.dates[2].isoformat()
+        assert night.symbol in issue["message"]
+        context.requests[employee.id, context.dates[2]].request_type = RequestType.OFF
+        assert not conflicts()
+
+
+def test_night_capacity_excludes_days_with_other_requests(app: Flask, simple_period: str, monkeypatch) -> None:
+    from shift_planner.services import precheck
+
+    with app.app_context():
+        context = load_context(get_session(), simple_period)
+        employee = context.employees[0]
+        employee.can_work_night = True
+        employee.night_max = 4
+        night = next(s for s in context.shifts if s.category == ShiftCategory.NIGHT)
+        bounds = {(day, night.id): (1, True) for day in context.dates[:4]}
+        monkeypatch.setattr(precheck, "staffing_count_bounds", lambda ctx: bounds)
+        for day in context.dates[:-2]:
+            context.requests[employee.id, day] = ShiftRequest(
+                period_id=simple_period, employee_id=employee.id, target_date=day,
+                request_type=RequestType.OFF, source="UI",
+            )
+        issues = precheck_context(context)["issues"]
+        shortage = next(i for i in issues if i["code"] == "NIGHT_MAX_TOTAL_SHORTAGE")
+        assert shortage["max_count"] == 2
+        assert "少なくとも2回不足" in shortage["message"]
