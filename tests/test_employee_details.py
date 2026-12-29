@@ -63,3 +63,17 @@ def test_employee_details_atomic_retry_and_omission(client, monkeypatch):
     assert client.put(url, json={"items": rows[:1]}).status_code == 200
     assert client.get(first + "/restrictions").get_json()["category_bans"] == ["NIGHT"]
     assert client.get(first + "/part-weekly-defaults").get_json() == defaults
+
+
+def test_add_employee_with_existing_period(client, simple_period, app):
+    from shift_planner.db import get_session
+    from shift_planner.models import PeriodEmployeeSetting
+
+    row = dict(name="追加職員", employment_type="FULL_TIME", primary_floor="3F", client_id="new:1")
+    response = client.put("/api/employees/batch", json={"items": [row]})
+    assert response.status_code == 200, response.get_json()
+    employee_id = response.get_json()["created"][0]["id"]
+    with app.app_context():
+        assert get_session().query(PeriodEmployeeSetting).filter_by(
+            period_id=simple_period, employee_id=employee_id
+        ).count() == 1
