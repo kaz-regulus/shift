@@ -381,3 +381,35 @@ it("水曜と土曜の対象勤務だけに所属制限を保存する", async (
     api.mockRestore();
   }
 });
+
+it("一覧の勤務と曜日を読み取り専用タグで表示し、詳細の削除を反映する", () => {
+  document.body.innerHTML = staffingTemplate;
+  const symbols = ["⑱", "早", "早/有", "早/休", "バ早"];
+  const feature = new StaffingFeature({
+    groupRules: () => [1, 2, 4, 5].map(weekday => ({
+      id: String(weekday), weekday, name: "早出", member_shift_type_ids: symbols,
+      scope: "WEEKDAY", active: true, min_count: 2, target_date: null
+    })),
+    shifts: () => symbols.map(symbol => ({ id: symbol, symbol, name: symbol, code: symbol } as ShiftType)),
+    onGroupRulesSaved: vi.fn()
+  });
+  feature.initialize();
+  const cell = (column: number) =>
+    document.querySelector<HTMLElement>(`#staffing-group-table-body td:nth-child(${column})`)!;
+  const labels = (column: number) =>
+    Array.from(cell(column).querySelectorAll(".flex-wrap > span"), tag => tag.textContent);
+  expect(labels(2)).toEqual(symbols);
+  expect(labels(3)).toEqual(["火曜", "水曜", "金曜", "土曜"]);
+  for (const column of [2, 3]) {
+    expect(cell(column).querySelector("button")).toBeNull();
+    expect(cell(column).textContent).not.toContain("、");
+  }
+  for (const attr of ["data-remove-group-shift", "data-remove-group-weekday"]) {
+    const count = document.querySelectorAll(`#staffing-group-detail [${attr}]`).length;
+    for (let i = 0; i < count; i++) {
+      document.querySelector<HTMLButtonElement>(`#staffing-group-detail [${attr}]`)!.click();
+    }
+  }
+  expect(cell(2).textContent).toBe("未選択");
+  expect(cell(3).textContent).toBe("未選択");
+});

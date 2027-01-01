@@ -362,23 +362,21 @@ export class StaffingFeature {
     return shift ? shiftTitle(shift) : `不明な勤務 ${shiftId}`;
   }
 
-  private shiftTagList(values: string[], removeAttribute: string): string {
+  private groupTag(label: string, value: string, removeAttribute?: string, title?: string): string {
+    const button = removeAttribute
+      ? `<button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${escapeHtml(value)}" aria-label="${escapeHtml(label)}を削除">×</button>`
+      : "";
+    const tooltip = title ? ` title="${escapeHtml(title)}"` : "";
+    return `<span class="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700"${tooltip}>${escapeHtml(label)}${button}</span>`;
+  }
+
+  private shiftTagList(values: string[], removeAttribute?: string): string {
     if (!values.length) {
       return '<span class="text-sm text-slate-500">未選択</span>';
     }
-    return values
-      .map(
-        (shiftId) =>
-          `<span class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700" title="${escapeHtml(
-            this.shiftTitleById(shiftId)
-          )}">
-            ${escapeHtml(this.shiftLabel(shiftId))}
-            <button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${escapeHtml(
-              shiftId
-            )}" aria-label="${escapeHtml(this.shiftLabel(shiftId))}を削除">×</button>
-          </span>`
-      )
-      .join("");
+    return values.map(id =>
+      this.groupTag(this.shiftLabel(id), id, removeAttribute, this.shiftTitleById(id))
+    ).join("");
   }
 
   private weekdayOptions(selectedWeekdays: number[]): string {
@@ -390,21 +388,13 @@ export class StaffingFeature {
       .join("");
   }
 
-  private weekdayTagList(values: number[], removeAttribute: string): string {
+  private weekdayTagList(values: number[], removeAttribute?: string): string {
     if (!values.length) {
       return '<span class="text-sm text-slate-500">未選択</span>';
     }
-    return sortedUniqueNumbers(values)
-      .map(
-        (weekday) =>
-          `<span class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700">
-            ${weekdayLabel(weekday)}
-            <button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${weekday}" aria-label="${weekdayLabel(
-              weekday
-            )}を削除">×</button>
-          </span>`
-      )
-      .join("");
+    return sortedUniqueNumbers(values).map(day =>
+      this.groupTag(weekdayLabel(day), String(day), removeAttribute)
+    ).join("");
   }
 
   private renderNewGroupForm(): void {
@@ -524,8 +514,8 @@ export class StaffingFeature {
     ];
     if (!detail) {
       fields[0] = `<span data-group-name>${escapeHtml(group.name)}</span>`;
-      fields[1] = escapeHtml(group.member_shift_type_ids.map((id) => this.shiftLabel(id)).join("、") || "未選択");
-      fields[2] = group.weekdays.map(weekdayLabel).join("、") || "未選択";
+      fields[1] = `<div class="flex flex-wrap gap-1">${this.shiftTagList(group.member_shift_type_ids)}</div>`;
+      fields[2] = `<div class="flex flex-wrap gap-1">${this.weekdayTagList(group.weekdays)}</div>`;
     }
     const labels = ["名称", "対象勤務", "曜日", "下限人数", "適用状態"];
     return fields.map((field, index) => detail
