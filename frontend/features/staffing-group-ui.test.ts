@@ -287,3 +287,33 @@ describe("staffing group add-style UI", () => {
     expect(dirtyDraftLabels()).toContain("勤務グループ人数");
   });
 });
+
+it("水曜と土曜の対象勤務だけに所属制限を保存する", async () => {
+  document.body.innerHTML = staffingTemplate + '<div id="global-message"></div>';
+  const rules: StaffingGroupRule[] = [1, 2, 5].map(weekday => ({
+    id: String(weekday), weekday, name: "早出", member_shift_type_ids: ["early", "18"],
+    scope: "WEEKDAY", active: true, min_count: 2, target_date: null
+  }));
+  const feature = new StaffingFeature({
+    groupRules: () => rules, shifts: () => [], onGroupRulesSaved: vi.fn()
+  });
+  const api = vi.spyOn(requests, "api").mockResolvedValue({items: rules});
+  try {
+    feature.initialize();
+    for (const day of [2, 5]) {
+      const select = document.querySelector<HTMLSelectElement>(
+        `[data-floor-day="${day}"][data-floor-shift="early"]`)!;
+      select.value = "3F,COMMON";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    expect(await feature.savePending()).toBe(true);
+    const items = JSON.parse(String(api.mock.calls[0][1]?.body)).items;
+    expect(items[0].allowed_floors).toBeUndefined();
+    for (const item of items.slice(1)) {
+      expect(item.allowed_floors).toEqual({early: ["3F", "COMMON"]});
+    }
+    expect(expandStaffingGroupDraftState(buildStaffingGroupDraftsFromRules(items))).toEqual(items);
+  } finally {
+    api.mockRestore();
+  }
+});

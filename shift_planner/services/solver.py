@@ -515,6 +515,7 @@ def _fixed_paid_leave_units_for_employee(
 def _ordinary_day_check(context: SchedulingContext):
     """日付固有の配置条件がない在籍日だけ、職員別の候補を再利用できる。"""
     disabled = {day for (day, _), count in context.staffing_exceptions.items() if count is None}
+    disabled.update(day for day, _ in context.group_floors)
     weekday_sensitive = {row[0] for row in context.weekday_bans | context.weekday_category_bans}
 
     def ordinary(employee_id: str, day: date) -> bool:

@@ -122,6 +122,7 @@ export type StaffingGroupRule = {
   id: string;
   name: string;
   member_shift_type_ids: string[];
+  allowed_floors?: Record<string, string[]>;
   scope: "STANDARD" | "WEEKDAY" | "DATE";
   weekday: number | null;
   target_date: string | null;

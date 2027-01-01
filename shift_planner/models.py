@@ -582,6 +582,9 @@ class StaffingGroupRule(Base, TimestampMixin):
     min_count: Mapped[int] = mapped_column(Integer)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    allowed_floors: Mapped[dict[str, list[str]]] = mapped_column(
+        JSON, default=dict, server_default="{}"
+    )
     members: Mapped[list["StaffingGroupRuleMember"]] = relationship(
         back_populates="rule",
         cascade="all, delete-orphan",
@@ -604,6 +607,7 @@ class StaffingGroupRule(Base, TimestampMixin):
             "target_date": self.target_date.isoformat() if self.target_date else None,
             "min_count": self.min_count,
             "active": self.active,
+            "allowed_floors": self.allowed_floors or {},
             "member_shift_type_ids": [item.shift_type_id for item in self.members],
         }
 

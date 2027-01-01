@@ -2670,3 +2670,61 @@ def test_night_capacity_excludes_days_with_other_requests(app: Flask, simple_per
         shortage = next(i for i in issues if i["code"] == "NIGHT_MAX_TOTAL_SHORTAGE")
         assert shortage["max_count"] == 2
         assert "少なくとも2回不足" in shortage["message"]
+
+
+def test_group_floors_by_weekday(client, app, simple_period):
+    url = "/api/staffing-group-rules/batch"
+    with app.app_context():
+        session = get_session()
+        ctx = load_context(session, simple_period)
+        shift = ctx.shifts_by_code["3_DAY"]
+        shift.floor = Floor.COMMON
+        sid = shift.id
+        other = next(s.id for s in ctx.shifts if s.id != sid)
+        emp = ctx.employees[0]
+        emp.primary_floor = Floor.FLOOR_4
+        emp.can_cross_floor_support = True
+        eid = emp.id
+        session.commit()
+    rows = [dict(name="テスト", scope="WEEKDAY", weekday=d, min_count=1,
+                 member_shift_type_ids=[sid], allowed_floors={sid: ["3F", "COMMON"]})
+            for d in (2, 5)]
+    for invalid in [{other: ["3F"]}, {sid: []}, {sid: ["NONE"]}]:
+        assert client.put(url, json={"items": [dict(rows[0], allowed_floors=invalid)]}).status_code == 400
+    response = client.put(url, json={"items": rows})
+    assert response.status_code == 200, response.json
+    assert all(r["allowed_floors"] == rows[0]["allowed_floors"] for r in response.json["items"]
+               if r["name"] == "テスト")
+    with app.app_context():
+        ctx = load_context(get_session(), simple_period)
+        emp = next(e for e in ctx.employees if e.id == eid)
+        for day in ctx.dates:
+            assert _eligible_shift(ctx, emp, day, ctx.shifts_by_id[sid], 5, {}) == (
+                day.weekday() not in (2, 5)
+            )
+        result = solve_context(ctx, phase=5, time_limit_seconds=10, optimize=False)
+        assert result.assignments, result.message
+        assert not validate_assignment_map(ctx, result.assignments)[0]
+        wed = next(d for d in ctx.dates if d.weekday() == 2)
+        assert result.assignments[eid, wed] != sid
+        assert _eligible_shift(ctx, emp, wed, ctx.shifts_by_id[other], 5, {}) == (
+            _eligible_shift(ctx, emp, ctx.dates[0], ctx.shifts_by_id[other], 5, {})
+        )
+        result.assignments[eid, wed] = sid
+        errors, _ = validate_assignment_map(ctx, result.assignments)
+        assert any("自動配置対象" in error for error in errors)
+        ctx.requests[eid, wed] = ShiftRequest(
+            employee_id=eid, target_date=wed, request_type=RequestType.SHIFT,
+            shift_type_id=sid, source="UI",
+        )
+        assert _eligible_shift(ctx, emp, wed, ctx.shifts_by_id[sid], 5, {})
+    saved = [r for r in response.json["items"] if r["name"] == "テスト"]
+    assert len(saved) == 2
+    for row in saved:
+        del row["allowed_floors"]
+    kept = client.put(url, json={"items": saved})
+    assert kept.status_code == 200
+    assert all(r["allowed_floors"] for r in kept.json["items"] if r["name"] == "テスト")
+    cleared = client.put(url, json={"items": [dict(r, allowed_floors={}) for r in saved]})
+    assert cleared.status_code == 200
+    assert not any(r["allowed_floors"] for r in cleared.json["items"] if r["name"] == "テスト")
