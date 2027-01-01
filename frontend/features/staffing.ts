@@ -273,7 +273,16 @@ export class StaffingFeature {
     );
   }
 
+  private setCreating(creating: boolean): void {
+    byId("staffing-group-form").hidden = !creating;
+    byId("staffing-group-detail").hidden = creating;
+    byId("staffing-detail-title").textContent = creating ? "勤務グループを新規作成" : "勤務グループ詳細";
+    byId("staffing-group-new").setAttribute("aria-expanded", String(creating));
+    setInlineError("staffing-group-error", "");
+  }
+
   private resetNewGroupForm(): void {
+    if (document.getElementById("staffing-group-form")) this.setCreating(false);
     this.newGroup = {
       name: defaultGroupName,
       memberShiftTypeIds: [],
@@ -606,10 +615,23 @@ export class StaffingFeature {
           row.classList.add("is-current");
           this.renderGroupDetail(this.findGroup(this.groupStore.value, id));
         };
-        row.addEventListener("focusin", select);
+        // Focusing a row by tab or mouse must not discard a draft before click.
+        row.addEventListener("focusin", () => {
+          if (byId("staffing-group-form").hidden) select();
+        });
+        row.addEventListener("click", event => {
+          if (byId("staffing-group-form").hidden) return;
+          if (this.hasPendingNewGroupForm() &&
+              !window.confirm("入力中の新規グループを破棄して一覧に戻りますか？")) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+          this.resetNewGroupForm();
+        }, true);
         row.addEventListener("click", select);
         row.addEventListener("input", (event) => {
-          select();
+          if (byId("staffing-group-form").hidden) select();
           const input = event.target as HTMLInputElement;
           const field = input.dataset.groupField;
           if (field !== "name" && field !== "min_count") return;
@@ -814,6 +836,9 @@ export class StaffingFeature {
 
   private bindActions(): void {
     const requiredIds = [
+      "staffing-group-new",
+      "staffing-group-cancel",
+      "staffing-group-form",
       "staffing-group-add-name",
       "staffing-group-add",
       "staffing-group-add-min-count",
@@ -830,6 +855,16 @@ export class StaffingFeature {
       console.warn("Staffing group add form is not available; skipping action binding.");
       return;
     }
+    byId("staffing-group-new").addEventListener("click", () => {
+      this.setCreating(true);
+      const name = byId<HTMLInputElement>("staffing-group-add-name");
+      name.focus();
+      name.select();
+    });
+    byId("staffing-group-cancel").addEventListener("click", () => {
+      this.resetNewGroupForm();
+      byId("staffing-group-new").focus();
+    });
     byId("staffing-group-add").addEventListener("click", () => this.addGroupRulesFromForm());
     byId<HTMLInputElement>("staffing-group-add-name").addEventListener("input", (event) => {
       this.newGroup.name = (event.currentTarget as HTMLInputElement).value;
@@ -900,11 +935,26 @@ export class StaffingFeature {
     }
     setInlineError("staffing-group-error", "");
     const groups = buildStaffingGroupDraftsFromForm(this.newGroup);
+    if (!this.filteredGroups(groups).length) {
+      const filters = this.filters();
+      const group = groups[0];
+      if (!group.member_shift_type_ids.includes(filters.staffingShift)) {
+        byId<HTMLSelectElement>("staffing-shift-filter").value = "";
+      }
+      if (!group.weekdays.includes(Number(filters.staffingWeekday))) {
+        byId<HTMLSelectElement>("staffing-weekday-filter").value = "";
+      }
+      if (String(group.active) !== filters.staffingActive) {
+        byId<HTMLSelectElement>("staffing-active-filter").value = "";
+      }
+      persistUi({ filters: { ...this.filters() } });
+    }
     this.selectedGroupId = groups[0].id;
     this.groupStore?.mutate((state) => {
       state.weekdayGroups.push(...groups);
     });
     this.resetNewGroupForm();
+    byId("staffing-group-detail").querySelector<HTMLInputElement>("[data-group-field='name']")?.focus();
   }
 
   public hasPending(): boolean {
