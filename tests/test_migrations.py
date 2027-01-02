@@ -11,6 +11,7 @@ def test_existing_database_adds_missing_employee_employment_dates(app, simple_pe
         with get_engine().begin() as connection:
             connection.exec_driver_sql("DROP TABLE staffing_exceptions")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN remembered_settings")
+            connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN hidden_from_list")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN hired_on")
             connection.exec_driver_sql("ALTER TABLE employees DROP COLUMN retired_on")
             connection.exec_driver_sql("ALTER TABLE schedule_versions DROP COLUMN condition_snapshot")
@@ -40,4 +41,5 @@ def test_existing_database_adds_missing_employee_employment_dates(app, simple_pe
             assert connection.exec_driver_sql(
                 "SELECT DISTINCT remembered_settings FROM employees"
             ).scalars().all() == ["{}"]
-        assert version == "0023_group_zero"
+            assert connection.exec_driver_sql("SELECT DISTINCT hidden_from_list FROM employees").scalars().all() == [0]
+        assert version == "0024_employee_visibility"

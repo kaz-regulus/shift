@@ -1,4 +1,5 @@
 export type Employee = {
+  hidden_from_list?: boolean;
   remembered_settings?: Partial<Pick<Employee,
     "night_min" | "night_target" | "night_max" | "can_be_night_leader" |
     "extra_early_max" | "can_cross_floor_support"
