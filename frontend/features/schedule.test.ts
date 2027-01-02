@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Assignment, Employee, ShiftType } from "../core/types";
 import {
   buildDailyShiftCounts,
+  renderDailyShiftValue,
   ScheduleFeature,
   buildExternalNightLeaderTopRow,
   buildShiftSummary,
@@ -273,6 +274,22 @@ describe("shift summary", () => {
 });
 
 describe("daily shift counts", () => {
+  it("shows names alone for work, counts alone for leave and blanks for empty days", () => {
+    const row = {
+      symbol: "△", title: "日勤", counts: { day: 2, empty: 0 },
+      names: { day: ["職員A", "職員<B>"] }
+    };
+    const cell = document.createElement("td");
+    cell.innerHTML = renderDailyShiftValue(row, "day");
+    expect(cell.textContent).toBe("職員A職員<B>");
+    expect(cell.children).toHaveLength(2);
+    expect(renderDailyShiftValue(row, "empty")).toBe("");
+    for (const symbol of ["休", "有休"]) {
+      cell.innerHTML = renderDailyShiftValue({ ...row, symbol, names: {} }, "day");
+      expect(cell.textContent).toBe("2");
+    }
+  });
+
   it("lists everyone assigned, including hidden employees, except on full days off", () => {
     const date = "2026-07-16";
     const shifts = [

@@ -234,6 +234,14 @@ function assignmentShiftTitle(
   return shift ? `${shift.code} ${shift.name}` : assignment.symbol || "不明な勤務";
 }
 
+export function renderDailyShiftValue(row: DailyShiftCountRow, date: string): string {
+  const names = row.names[date];
+  if (names?.length) {
+    return names.map((name) => `<span class="block">${escapeHtml(name)}</span>`).join("");
+  }
+  return row.counts[date] ? `<strong>${row.counts[date]}</strong>` : "";
+}
+
 export function buildDailyShiftCounts(
   startDate: string,
   endDate: string,
@@ -1421,12 +1429,7 @@ export class ScheduleFeature {
     const body = dailyCounts.rows
       .map((row) => {
         const cells = dailyCounts.columns
-          .map(({ target_date }) => {
-            const names = (row.names[target_date] || [])
-              .map((name) => `<span class="block">${escapeHtml(name)}</span>`)
-              .join("");
-            return `<td><strong>${row.counts[target_date] || ""}</strong>${names}</td>`;
-          })
+          .map(({ target_date }) => `<td>${renderDailyShiftValue(row, target_date)}</td>`)
           .join("");
         return `<tr>
           <th title="${escapeHtml(row.title)}">${escapeHtml(row.symbol)}</th>
@@ -1436,7 +1439,7 @@ export class ScheduleFeature {
       .join("");
     byId("schedule-daily-count").innerHTML = `<div class="schedule-daily-count-header">
         <h4 id="schedule-daily-count-title">日別勤務数</h4>
-        <p>選択中の保存版を勤務記号別に集計します。休み・有給は人数のみ表示します。</p>
+        <p>休み・有給は人数のみ、その他の勤務は職員名のみ表示します。</p>
       </div>
       <div class="schedule-daily-count-scroll">
         <table class="schedule-daily-count-table">
