@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Assignment, Employee, ShiftType } from "../core/types";
 import {
   buildDailyShiftCounts,
+  renderDailyShiftValue,
   ScheduleFeature,
   buildExternalNightLeaderTopRow,
   buildShiftSummary,
@@ -273,6 +274,51 @@ describe("shift summary", () => {
 });
 
 describe("daily shift counts", () => {
+  it("shows names alone for work, counts alone for leave and blanks for empty days", () => {
+    const row = {
+      symbol: "△", title: "日勤", counts: { day: 2, empty: 0 },
+      names: { day: ["職員A", "職員<B>"] }
+    };
+    const cell = document.createElement("td");
+    cell.innerHTML = renderDailyShiftValue(row, "day");
+    expect(cell.textContent).toBe("職員A職員<B>");
+    expect(cell.children).toHaveLength(2);
+    expect(renderDailyShiftValue(row, "empty")).toBe("");
+    for (const symbol of ["休", "有休"]) {
+      cell.innerHTML = renderDailyShiftValue({ ...row, symbol, names: {} }, "day");
+      expect(cell.textContent).toBe("2");
+    }
+  });
+
+  it("lists everyone assigned, including hidden employees, except on full days off", () => {
+    const date = "2026-07-16";
+    const shifts = [
+      shift("day", "△", 1),
+      { ...shift("rest", "休", 2), category: "REST" },
+      { ...shift("paid", "年休", 3), category: "PAID_LEAVE" },
+      { ...shift("half", "早/有", 4), category: "EARLY", paid_leave_units: 1 }
+    ];
+    const symbols = ["△", "△", "休", "年休", "早/有", "旧", "有休"];
+    const { rows } = buildDailyShiftCounts(date, date, shifts,
+      symbols.map((symbol, i) => summaryAssignment(
+        String(i), shifts.find((item) => item.symbol === symbol)?.id || symbol, date, symbol
+      )),
+      [{ target_date: date, name: " 外部A ", note: null }],
+      symbols.map((_, i) => ({
+        ...employee(String(i), true, i), name: "職員" + i, hidden_from_list: i === 1
+      }))
+    );
+    const names = (symbol: string) => rows.find((row) => row.symbol === symbol)?.names[date];
+    expect(names("△")).toEqual(["職員0", "職員1"]);
+    expect(names("早/有")).toEqual(["職員4"]);
+    expect(names("旧")).toEqual(["職員5"]);
+    expect(names("ヤ")).toEqual(["外部A"]);
+    for (const symbol of ["休", "年休", "有休"]) {
+      expect(rows.find((row) => row.symbol === symbol)?.counts[date]).toBe(1);
+      expect(names(symbol)).toBeUndefined();
+    }
+  });
+
   it("counts saved assignments by shift symbol and date", () => {
     const fourDay = { ...shift("four-day", "4△", 20), category: "DAY" };
     const eighteen = { ...shift("eighteen", "⑱", 5), category: "LATE" };

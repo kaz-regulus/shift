@@ -28,14 +28,16 @@ class ApiModel(BaseModel):
 
 
 class EmployeePayload(ApiModel):
+    hidden_from_list: StrictBool = False
     remembered_settings: dict[str, StrictInt | StrictBool] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def serialize_employee(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        # Older clients omit this field on both single and batch updates.
-        if "remembered_settings" not in self.model_fields_set:
-            data.pop("remembered_settings", None)
+        # Older clients omit these fields on both single and batch updates.
+        for field in ("remembered_settings", "hidden_from_list"):
+            if field not in self.model_fields_set:
+                data.pop(field, None)
         return data
 
     code: str | None = Field(default=None, min_length=1, max_length=40)
