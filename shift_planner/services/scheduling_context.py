@@ -975,7 +975,11 @@ def load_context(
     )
     fingerprint_payload: dict[str, Any] = {
         "period": period.to_dict(),
-        "employees": [item.to_dict() for item in employees],
+        # List visibility is not a scheduling condition.
+        "employees": [
+            {k: v for k, v in item.to_dict().items() if k != "hidden_from_list"}
+            for item in employees
+        ],
         "shifts": [item.to_dict() for item in shifts],
         "settings": [
             {

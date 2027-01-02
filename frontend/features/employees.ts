@@ -351,6 +351,7 @@ export class EmployeeFeature {
   private filtered(items: Employee[]): Employee[] {
     const filters = this.filters();
     const search = filters.employeeSearch.toLowerCase();
+    const visibility = byId<HTMLSelectElement>("employee-visibility-filter").value;
     const summaries = this.summaries(items);
     return items
       .filter((item) => {
@@ -360,7 +361,10 @@ export class EmployeeFeature {
           !filters.employeeSupport ||
           (item.primary_floor !== "COMMON" &&
             String(item.can_cross_floor_support) === filters.employeeSupport);
+        const visibilityMatches = visibility === "all" ||
+          Boolean(item.hidden_from_list) === (visibility === "hidden");
         const tenureMatches =
+          visibility === "hidden" ||
           !filters.employeeTenure ||
           (filters.employeeTenure === "current" && !retired) ||
           (filters.employeeTenure === "retired" && retired);
@@ -370,7 +374,7 @@ export class EmployeeFeature {
           (!filters.employeeEmployment ||
             item.employment_type === filters.employeeEmployment) &&
           (!filters.employeeActive || String(item.active) === filters.employeeActive) &&
-          tenureMatches &&
+          visibilityMatches && tenureMatches &&
           (!filters.employeeNight ||
             String(item.can_work_night) === filters.employeeNight) &&
           (!filters.employeeLeader ||
@@ -417,7 +421,8 @@ export class EmployeeFeature {
         ].filter(Boolean).join(" ");
         return `<tr data-employee-id="${escapeHtml(employee.id)}" class="${rowClass}">
           <td><div class="employee-sort-cell">${sortHandle}</div></td>
-          <td class="font-medium text-slate-950">${escapeHtml(employee.name)}</td>
+          <td class="font-medium text-slate-950">${escapeHtml(employee.name)}${employee.hidden_from_list
+            ? ' <span class="text-xs text-slate-500">非表示</span>' : ""}</td>
           <td>${escapeHtml(labelFor(floors, employee.primary_floor))}</td>
           <td>${escapeHtml(labelFor(employmentTypes, employee.employment_type))}</td>
           <td>${targetBadge(employee.active)}</td>
@@ -611,6 +616,10 @@ export class EmployeeFeature {
     activeSelect.value = String(employee.active);
     activeSelect.onchange = () =>
       this.update(employee.id, { active: activeSelect.value === "true" });
+
+    const hidden = byId<HTMLInputElement>("employee-hidden-from-list");
+    hidden.checked = Boolean(employee.hidden_from_list);
+    hidden.onchange = () => this.update(employee.id, { hidden_from_list: hidden.checked });
 
     this.renderRetirementManagement(employee);
 
@@ -1179,6 +1188,13 @@ export class EmployeeFeature {
   }
 
   private bindFilters(): void {
+    // The recovery view is temporary. Always start with the normal list.
+    const visibility = byId<HTMLSelectElement>("employee-visibility-filter");
+    visibility.addEventListener("input", () => {
+      byId<HTMLSelectElement>("employee-tenure-filter").disabled = visibility.value === "hidden";
+      this.currentId = null;
+      this.render(this.store?.value || []);
+    });
     [
       "employee-search",
       "employee-floor-filter",
@@ -1218,6 +1234,11 @@ export class EmployeeFeature {
     byId("employee-undo").onclick = () => this.store?.undo();
     byId("employee-redo").onclick = () => this.store?.redo();
     byId("employee-add").addEventListener("click", () => {
+      const visibility = byId<HTMLSelectElement>("employee-visibility-filter");
+      if (visibility.value === "hidden") {
+        visibility.value = "visible";
+        byId<HTMLSelectElement>("employee-tenure-filter").disabled = false;
+      }
       const id = `new:${crypto.randomUUID()}`;
       const maxOrder = Math.max(0, ...(this.store?.value.map((item) => item.display_order) || []));
       this.currentId = id;
@@ -1316,6 +1337,7 @@ export class EmployeeFeature {
       const result = await this.review.save(payload);
       if (!result) return false;
       this.currentId = result.created?.find(c => c.client_id === this.currentId)?.id ?? this.currentId;
+      if (!this.filtered(result.items).some(item => item.id === this.currentId)) this.currentId = null;
       this.resetStore(result.items);
       this.options.onEmployeesSaved(result.items);
       showMessage("職員設定を保存しました。");

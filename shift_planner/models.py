@@ -60,6 +60,7 @@ class Employee(Base, TimestampMixin):
     primary_floor: Mapped[Floor] = mapped_column(Enum(Floor))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     display_order: Mapped[int] = mapped_column(Integer, default=0)
+    hidden_from_list: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     hired_on: Mapped[date | None] = mapped_column(Date)
     retired_on: Mapped[date | None] = mapped_column(Date)
     leave_started_on: Mapped[date | None] = mapped_column(Date)
@@ -131,6 +132,7 @@ class Employee(Base, TimestampMixin):
             "primary_floor": self.primary_floor.value,
             "active": self.active,
             "display_order": self.display_order,
+            "hidden_from_list": self.hidden_from_list,
             "hired_on": self.hired_on.isoformat() if self.hired_on else None,
             "retired_on": self.retired_on.isoformat() if self.retired_on else None,
             "max_consecutive_days": self.max_consecutive_days,

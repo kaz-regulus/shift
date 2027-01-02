@@ -41,6 +41,13 @@
         <option value="PART_TIME">パート</option>
       </select>
     </label>
+    <label>一覧表示
+      <select id="employee-visibility-filter" class="field-input">
+        <option value="visible">表示中</option>
+        <option value="hidden">非表示のみ（退職済み含む）</option>
+        <option value="all">すべて</option>
+      </select>
+    </label>
     <label>生成対象
       <select id="employee-active-filter" class="field-input">
         <option value="">すべて</option>
@@ -152,6 +159,8 @@
               <option value="true">対象</option>
               <option value="false">対象外</option>
             </select></label>
+            <label class="checkbox-row col-span-3"><input id="employee-hidden-from-list" type="checkbox">一覧から非表示</label>
+            <p class="col-span-3 text-xs text-slate-600">職員一覧だけに反映します。生成対象と勤務履歴は変わりません。「一覧表示」の「非表示のみ」で再表示できます。</p>
           </div>
         </section>
 

@@ -77,3 +77,38 @@ def test_add_employee_with_existing_period(client, simple_period, app):
         assert get_session().query(PeriodEmployeeSetting).filter_by(
             period_id=simple_period, employee_id=employee_id
         ).count() == 1
+
+
+def test_visibility_not_a_scheduling_condition(app, client, simple_period):
+    from shift_planner.db import get_session
+    from shift_planner.services.scheduling_context import load_context
+    from shift_planner.services.solver import solve_context
+    from shift_planner.services.validator import validate_assignment_map
+
+    def context():
+        return load_context(get_session(), simple_period)
+
+    with app.app_context():
+        before = context()
+        fingerprint = before.input_fingerprint
+        snapshot = before.condition_snapshot
+    url = "/api/employees"
+    employees = client.get(url).json
+    assert all(not e["hidden_from_list"] for e in employees)
+    first = employees[0]
+    row = {k: v for k, v in first.items() if k != "code"}
+    row["hidden_from_list"] = True
+    response = client.put(url + "/batch", json={"items": [row]})
+    assert response.status_code == 200, response.json
+    assert client.get(url).json == [dict(first, hidden_from_list=True), *employees[1:]]
+    with app.app_context():
+        after = context()
+        assert after.input_fingerprint == fingerprint
+        assert after.condition_snapshot == snapshot
+        result = solve_context(after, phase=1, time_limit_seconds=10, optimize=False)
+        assert any(eid == first["id"] for eid, day in result.assignments)
+        assert not validate_assignment_map(after, result.assignments)[0]
+    del row["hidden_from_list"]
+    assert client.put(url + "/batch", json={"items": [row]}).json["items"][0]["hidden_from_list"]
+    row["hidden_from_list"] = False
+    assert client.put(url + "/batch", json={"items": [row]}).json["items"] == employees

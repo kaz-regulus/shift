@@ -489,3 +489,56 @@ describe("employee drag sorting", () => {
 });
 
 
+
+it("生成対象外の職員を個別に非表示にして退職後も復元できる", async () => {
+  document.body.innerHTML = '<div id="global-message"></div>' + employeesTemplate + dialogsTemplate;
+  const rows = ["A", "B", "C"].map((id, i) => ({...employee(id, i + 1), active: false}));
+  const feature = new EmployeeFeature({
+    employees: () => rows, shifts: () => [], currentPeriod: () => null,
+    settingSummaries: () => [], onEmployeesSaved: vi.fn(),
+    onSettingSummariesInvalidated: async () => {}
+  });
+  const click = (sel: string) => document.querySelector<HTMLElement>(sel)!.click();
+  const visible = () => Array.from(document.querySelectorAll<HTMLElement>("#employee-table-body tr"),
+    row => row.dataset.employeeId);
+  const saved: Employee[][] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/batch")) {
+      const {items} = JSON.parse(String(init.body));
+      saved.push(items);
+      return Response.json({items, created: []});
+    }
+    return Response.json(url.endsWith("defaults") ? [] : {});
+  });
+  try {
+    feature.initialize();
+    click('[data-employee-id="A"]');
+    click("#employee-hidden-from-list");
+    expect(visible()).toEqual(["B", "C"]);
+    click("#employee-undo");
+    expect(visible()).toEqual(["A", "B", "C"]);
+    click("#employee-redo");
+    expect(await feature.savePending()).toBe(true);
+    expect(saved[0][0]).toMatchObject({active: false, hidden_from_list: true, retired_on: null});
+    feature.refresh([{...rows[0], hidden_from_list: true, retired_on: "2020-01-01"}, ...rows.slice(1)]);
+    const filter = document.querySelector<HTMLSelectElement>("#employee-visibility-filter")!;
+    filter.value = "hidden";
+    filter.dispatchEvent(new Event("input"));
+    expect(visible()).toEqual(["A"]);
+    click('[data-employee-id="A"]');
+    click("#employee-hidden-from-list");
+    expect(await feature.savePending()).toBe(true);
+    expect(saved[1][0]).toMatchObject({active: false, hidden_from_list: false, retired_on: "2020-01-01"});
+    filter.value = "visible";
+    filter.dispatchEvent(new Event("input"));
+    expect(visible()).toEqual(["B", "C"]);
+    const tenure = document.querySelector<HTMLSelectElement>("#employee-tenure-filter")!;
+    tenure.value = "";
+    tenure.dispatchEvent(new Event("input"));
+    expect(visible()).toEqual(["A", "B", "C"]);
+  } finally {
+    vi.unstubAllGlobals();
+    unregisterDraft("employee-master");
+    document.body.replaceChildren();
+  }
+});
