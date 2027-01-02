@@ -1,3 +1,4 @@
+import { renderGroupGrid, type GroupChoice } from "./group-count-grid";
 import { api } from "../core/api";
 import { byId, showMessage } from "../core/dom";
 import { DraftStore, registerDirtyProvider, notifyDirtyProvidersChanged } from "../core/draft";
@@ -10,9 +11,8 @@ type Item = {
   group_rule_id: string | null;
   count: number | null;
 };
-type Choice = { id: string; label: string; normal: string; dates?: string[] };
 type Snapshot = { items: Item[]; revision: string };
-type Choices = { shifts: Choice[]; groups: Choice[] };
+type Choices = { shifts: GroupChoice[]; groups: GroupChoice[] };
 
 const key = (x: Item) => JSON.stringify([x.target_date, x.shift_type_id, x.group_rule_id]);
 const sorted = (items: Item[]) => items.map(({target_date, shift_type_id, group_rule_id, count}) =>
@@ -40,7 +40,7 @@ export function initializeExceptions(current: () => Pick<Period, "id" | "start_d
   let choices: Choices = { shifts: [], groups: [] };
   const group = () => kind.value === "group";
   const options = () => group() ? choices.groups : choices.shifts;
-  const applies = (c: Choice, day: string) => !c.dates || c.dates.includes(day);
+  const applies = (c: GroupChoice, day: string) => !c.dates || c.dates.includes(day);
 
   function status() {
     const changes = new Map(draft.baselineValue.map(x => [key(x), x.count]));
@@ -57,8 +57,9 @@ export function initializeExceptions(current: () => Pick<Period, "id" | "start_d
   function hint() {
     const c = options().find(x => x.id === target.value);
     count.disabled = mode.value === "off";
+    count.min = group() ? "0" : "1";
     const rule = group()
-      ? count.disabled ? "最低人数のみ解除（自動配置の候補に残ります）" : "その日の最低人数を変更"
+      ? count.disabled ? "最低人数とこのグループの所属制限を解除" : "その日の最低人数を変更"
       : count.disabled ? "固定勤務を残し、自動配置と補充を停止" : "補充を含む最終必要人数を指定";
     byId("ex-hint").textContent = "通常：" + (c?.normal ?? "対象なし") + " / " + rule;
   }
@@ -88,7 +89,31 @@ export function initializeExceptions(current: () => Pick<Period, "id" | "start_d
     return false;
   }
 
+  function editCell(day: string, id: string, n: number | undefined) {
+    if (current()?.id !== periodId) return fail("対象期間を再選択してください。");
+    if (groupsDirty()) return fail("勤務グループを先に保存してください。");
+    if (editing || pending) return fail("個別の入力を確定または取消してください。");
+    const items = draft.value.filter(x => x.group_rule_id !== id || x.target_date !== day);
+    if (n !== undefined) {
+      items.push({target_date: day, group_rule_id: id, shift_type_id: null, count: n});
+    }
+    // Keep the active cell mounted while the user enters multiple digits.
+    draft.replace(sorted(items), false, false);
+    error.textContent = "";
+    renderList();
+    notifyDirtyProvidersChanged();
+    return true;
+  }
+
   function render() {
+    const counts = new Map(draft.value.map(x => [key(x), x.count]));
+    renderGroupGrid(byId("ex-grid"), date.min, date.max, choices.groups,
+      (day, id) => counts.get(JSON.stringify([day, null, id])), editCell,
+      () => fail("最低人数は0～9999の整数で入力してください。"));
+    renderList();
+  }
+
+  function renderList() {
     const list = byId<HTMLTableSectionElement>("ex-list");
     list.replaceChildren();
     for (const item of draft.value) {
@@ -141,8 +166,9 @@ export function initializeExceptions(current: () => Pick<Period, "id" | "start_d
     if (!c) return fail("適用可能な対象を選択してください。");
     if (group() && groupsDirty()) return fail("勤務グループを先に保存してください。");
     const n = mode.value === "off" ? null : count.valueAsNumber;
-    if (n !== null && (!Number.isSafeInteger(n) || n < 1 || n > 9999))
-      return fail("1～9999の整数を入力してください。0名の場合は「無効」を選択してください。");
+    if (n !== null && (!Number.isSafeInteger(n) || n < (group() ? 0 : 1) || n > 9999))
+      return fail(group() ? "最低人数は0～9999の整数で入力してください。"
+        : "1～9999の整数を入力してください。0名の場合は「無効」を選択してください。");
     const item = {target_date: date.value, shift_type_id: group() ? null : c.id,
       group_rule_id: group() ? c.id : null, count: n};
     const rest = draft.value.filter(x => key(x) !== editing);
@@ -204,7 +230,7 @@ export function initializeExceptions(current: () => Pick<Period, "id" | "start_d
     if (!revision) return fail("変更を控え、全取消後に再読込してください。");
     if (pending && !add()) return false;
     if (!draft.dirty) return true;
-    if (groupsDirty() && draft.value.some(x => x.group_rule_id)) return fail("勤務グループを先に保存してください。");
+    if (groupsDirty() && [...draft.value, ...draft.baselineValue].some(x => x.group_rule_id)) return fail("勤務グループを先に保存してください。");
     const token = ++epoch;
     saving = true;
     fields.disabled = true;

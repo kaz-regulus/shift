@@ -40,4 +40,4 @@ def test_existing_database_adds_missing_employee_employment_dates(app, simple_pe
             assert connection.exec_driver_sql(
                 "SELECT DISTINCT remembered_settings FROM employees"
             ).scalars().all() == ["{}"]
-        assert version == "0021_staffing_exceptions"
+        assert version == "0023_group_zero"

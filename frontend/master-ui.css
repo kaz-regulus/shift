@@ -52,3 +52,38 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+#ex-grid {
+  max-height: 52vh;
+  overflow: auto;
+  scroll-padding: 3.5rem 0 0 10rem;
+  font-size: .875rem;
+}
+#ex-grid table { border-collapse: separate; border-spacing: 0; }
+#ex-grid th, #ex-grid td {
+  border: 1px solid #e2e8f0;
+  padding: 0;
+  text-align: center;
+}
+#ex-grid th { position: sticky; z-index: 1; background: #f8fafc; padding: .4rem; }
+#ex-grid thead th { top: 0; white-space: pre; min-width: 3.4rem; }
+#ex-grid th:first-child { left: 0; min-width: 9rem; max-width: 10rem; overflow-wrap: anywhere; text-align: left; }
+#ex-grid thead th:first-child { z-index: 2; }
+#ex-grid th small { display: block; font-weight: normal; color: #475569; }
+#ex-grid [data-weekday="6"] { color: #1d4ed8; background: #eff6ff; }
+#ex-grid [data-weekday="0"] { color: #b91c1c; background: #fff1f2; }
+#ex-grid td { color: #94a3b8; background: #f1f5f9; }
+#ex-grid input {
+  display: block;
+  width: 100%;
+  min-width: 3.4rem;
+  height: 2.6rem;
+  padding: .25rem;
+  text-align: center;
+  border: 0;
+  background: white;
+  color: #334155;
+}
+#ex-grid input::placeholder { color: #64748b; opacity: 1; }
+#ex-grid input.overridden { color: #1e40af; background: #dbeafe; font-weight: 700; }
+#ex-grid input:focus { outline: 2px solid #2563eb; outline-offset: -2px; }

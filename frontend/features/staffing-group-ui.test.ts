@@ -226,6 +226,51 @@ describe("staffing group add-style UI", () => {
     ).toBe("火曜 特別グループ");
   });
 
+  it("新規作成と詳細を切り替え、入力の破棄を確認する", () => {
+    document.body.innerHTML = staffingTemplate;
+    document.querySelector<HTMLElement>("[data-panel]")!.hidden = false;
+    const feature = new StaffingFeature({
+      groupRules: () => [0, 1].map(weekday => ({
+        id: String(weekday), name: ["月組", "火組"][weekday], member_shift_type_ids: ["day"],
+        scope: "WEEKDAY", weekday, target_date: null, min_count: 1, active: true
+      })),
+      shifts: () => [], onGroupRulesSaved: vi.fn()
+    });
+    feature.initialize();
+    const start = document.querySelector<HTMLButtonElement>(".grid-toolbar #staffing-group-new")!;
+    const form = document.getElementById("staffing-group-form")!;
+    const detail = document.getElementById("staffing-group-detail")!;
+    const name = document.querySelector<HTMLInputElement>("#staffing-group-add-name")!;
+    const selected = () => detail.querySelector<HTMLInputElement>("[data-group-field=name]")!.value;
+    expect(form.hidden).toBe(true);
+    start.click();
+    expect(detail.hidden).toBe(true);
+    expect(form.hidden).toBe(false);
+    expect(document.activeElement).toBe(name);
+    name.value = "下書き";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      const next = document.querySelectorAll<HTMLButtonElement>("[data-action=detail-group]")[1];
+      next.focus();
+      expect(confirm).not.toHaveBeenCalled();
+      next.click();
+      expect(name.value).toBe("下書き");
+      expect(form.hidden).toBe(false);
+      next.click();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(selected()).toBe("火組");
+      start.click();
+      expect(name.value).toBe("新規勤務グループ");
+      document.getElementById("staffing-group-cancel")!.click();
+      expect(selected()).toBe("火組");
+      expect(detail.hidden).toBe(false);
+      expect(document.activeElement).toBe(start);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
   it("does not throw when staffing group DOM is absent", () => {
     document.body.innerHTML = "";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -276,6 +321,7 @@ describe("staffing group add-style UI", () => {
     });
 
     feature.initialize();
+    document.getElementById("staffing-group-new")!.click();
     const select = document.getElementById(
       "staffing-group-add-shift-select"
     ) as HTMLSelectElement;
@@ -285,5 +331,85 @@ describe("staffing group add-style UI", () => {
     expect(await feature.savePending()).toBe(false);
     expect(document.getElementById("staffing-group-error")?.textContent).toContain("勤務グループを追加");
     expect(dirtyDraftLabels()).toContain("勤務グループ人数");
+    document.getElementById("staffing-group-add-weekday")!.click();
+    document.getElementById("staffing-group-add")!.click();
+    expect(document.getElementById("staffing-group-form")!.hidden).toBe(true);
+    expect(document.getElementById("staffing-group-detail")!.hidden).toBe(false);
+    expect(document.querySelector("#staffing-group-detail [data-floor-day]")).not.toBeNull();
+    expect(document.querySelector("tbody .is-current [data-group-name]")?.textContent).toBe("新規勤務グループ");
+    const api = vi.spyOn(requests, "api").mockResolvedValue({ items: [{
+      id: "saved", name: "新規勤務グループ", member_shift_type_ids: [shift.id],
+      scope: "WEEKDAY", weekday: 0, target_date: null, min_count: 1, active: true
+    }] });
+    try {
+      document.body.insertAdjacentHTML("beforeend", '<div id="global-message"></div>');
+      expect(await feature.savePending()).toBe(true);
+      expect(feature.hasPending()).toBe(false);
+      expect(document.querySelector("tbody [data-group-name]")?.textContent).toBe("新規勤務グループ");
+    } finally {
+      api.mockRestore();
+    }
   });
+});
+
+it("水曜と土曜の対象勤務だけに所属制限を保存する", async () => {
+  document.body.innerHTML = staffingTemplate + '<div id="global-message"></div>';
+  const rules: StaffingGroupRule[] = [1, 2, 5].map(weekday => ({
+    id: String(weekday), weekday, name: "早出", member_shift_type_ids: ["early", "18"],
+    scope: "WEEKDAY", active: true, min_count: 2, target_date: null
+  }));
+  const feature = new StaffingFeature({
+    groupRules: () => rules, shifts: () => [], onGroupRulesSaved: vi.fn()
+  });
+  const api = vi.spyOn(requests, "api").mockResolvedValue({items: rules});
+  try {
+    feature.initialize();
+    for (const day of [2, 5]) {
+      const select = document.querySelector<HTMLSelectElement>(
+        `[data-floor-day="${day}"][data-floor-shift="early"]`)!;
+      select.value = "3F,COMMON";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    expect(await feature.savePending()).toBe(true);
+    const items = JSON.parse(String(api.mock.calls[0][1]?.body)).items;
+    expect(items[0].allowed_floors).toBeUndefined();
+    for (const item of items.slice(1)) {
+      expect(item.allowed_floors).toEqual({early: ["3F", "COMMON"]});
+    }
+    expect(expandStaffingGroupDraftState(buildStaffingGroupDraftsFromRules(items))).toEqual(items);
+  } finally {
+    api.mockRestore();
+  }
+});
+
+it("一覧の勤務と曜日を読み取り専用タグで表示し、詳細の削除を反映する", () => {
+  document.body.innerHTML = staffingTemplate;
+  const symbols = ["⑱", "早", "早/有", "早/休", "バ早"];
+  const feature = new StaffingFeature({
+    groupRules: () => [1, 2, 4, 5].map(weekday => ({
+      id: String(weekday), weekday, name: "早出", member_shift_type_ids: symbols,
+      scope: "WEEKDAY", active: true, min_count: 2, target_date: null
+    })),
+    shifts: () => symbols.map(symbol => ({ id: symbol, symbol, name: symbol, code: symbol } as ShiftType)),
+    onGroupRulesSaved: vi.fn()
+  });
+  feature.initialize();
+  const cell = (column: number) =>
+    document.querySelector<HTMLElement>(`#staffing-group-table-body td:nth-child(${column})`)!;
+  const labels = (column: number) =>
+    Array.from(cell(column).querySelectorAll(".flex-wrap > span"), tag => tag.textContent);
+  expect(labels(2)).toEqual(symbols);
+  expect(labels(3)).toEqual(["火曜", "水曜", "金曜", "土曜"]);
+  for (const column of [2, 3]) {
+    expect(cell(column).querySelector("button")).toBeNull();
+    expect(cell(column).textContent).not.toContain("、");
+  }
+  for (const attr of ["data-remove-group-shift", "data-remove-group-weekday"]) {
+    const count = document.querySelectorAll(`#staffing-group-detail [${attr}]`).length;
+    for (let i = 0; i < count; i++) {
+      document.querySelector<HTMLButtonElement>(`#staffing-group-detail [${attr}]`)!.click();
+    }
+  }
+  expect(cell(2).textContent).toBe("未選択");
+  expect(cell(3).textContent).toBe("未選択");
 });

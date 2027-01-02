@@ -190,6 +190,7 @@ class StaffingRuleBatchPayload(ApiModel):
 class StaffingGroupRulePayload(ApiModel):
     name: str = Field(min_length=1, max_length=120)
     member_shift_type_ids: list[str] = Field(min_length=1)
+    allowed_floors: dict[str, list[str]] = Field(default_factory=dict)
     scope: RuleScope
     weekday: int | None = Field(default=None, ge=0, le=6)
     target_date: date | None = None
@@ -211,6 +212,11 @@ class StaffingGroupRulePayload(ApiModel):
             self.target_date = None
         if len(self.member_shift_type_ids) != len(set(self.member_shift_type_ids)):
             raise ValueError("対象勤務が重複しています")
+        for shift_id, floors in self.allowed_floors.items():
+            if shift_id not in self.member_shift_type_ids:
+                raise ValueError("所属の指定はグループの対象勤務に限ります")
+            if not floors or len(set(floors)) != len(floors) or set(floors) - {"3F", "4F", "COMMON"}:
+                raise ValueError("自動配置の所属を正しく選択してください")
         return self
 
 

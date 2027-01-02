@@ -565,7 +565,10 @@ class StaffingException(Base):
 
     __table_args__ = (
         CheckConstraint("(shift_type_id IS NULL) <> (group_rule_id IS NULL)"),
-        CheckConstraint("count IS NULL OR (typeof(count) = 'integer' AND count BETWEEN 1 AND 9999)"),
+        CheckConstraint(
+            "count IS NULL OR (typeof(count) = 'integer' AND "
+            "(count BETWEEN 1 AND 9999 OR (group_rule_id IS NOT NULL AND count = 0)))"
+        ),
         UniqueConstraint("period_id", "target_date", "shift_type_id"),
         UniqueConstraint("period_id", "target_date", "group_rule_id"),
     )
@@ -582,6 +585,9 @@ class StaffingGroupRule(Base, TimestampMixin):
     min_count: Mapped[int] = mapped_column(Integer)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    allowed_floors: Mapped[dict[str, list[str]]] = mapped_column(
+        JSON, default=dict, server_default="{}"
+    )
     members: Mapped[list["StaffingGroupRuleMember"]] = relationship(
         back_populates="rule",
         cascade="all, delete-orphan",
@@ -604,6 +610,7 @@ class StaffingGroupRule(Base, TimestampMixin):
             "target_date": self.target_date.isoformat() if self.target_date else None,
             "min_count": self.min_count,
             "active": self.active,
+            "allowed_floors": self.allowed_floors or {},
             "member_shift_type_ids": [item.shift_type_id for item in self.members],
         }
 

@@ -527,6 +527,12 @@ def apply_staffing_group_rule_batch(
         )
         rule = existing.get(item.id) if item.id else None
         if rule:
+            # Clients predating floor selection omit the field when editing other settings.
+            if "allowed_floors" not in item.model_fields_set:
+                data["allowed_floors"] = {
+                    sid: floors for sid, floors in rule.allowed_floors.items()
+                    if sid in item.member_shift_type_ids
+                }
             for key, value in data.items():
                 setattr(rule, key, value)
             rule.members = [

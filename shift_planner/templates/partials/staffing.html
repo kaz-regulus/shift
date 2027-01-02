@@ -18,7 +18,8 @@
         <h3 id="staffing-group-title">勤務グループ人数</h3>
         <p>複数の勤務をまとめて、曜日ごとの合計下限人数を指定します。</p>
       </div>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="staffing-group-new" type="button" class="button-secondary" aria-controls="staffing-group-form" aria-expanded="false">＋新規作成</button>
         <span id="staffing-group-dirty" class="status-chip">未保存 0</span>
         <button id="staffing-group-reset" type="button" class="button-secondary">全取消</button>
         <button id="staffing-group-save" type="button" class="button-primary">グループを保存</button>
@@ -36,8 +37,7 @@
       <aside class="detail-panel" aria-labelledby="staffing-detail-title">
         <h3 id="staffing-detail-title">勤務グループ詳細</h3>
         <div id="staffing-group-detail"></div>
-        <div class="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3">
-          <h4 class="text-sm font-semibold text-slate-800">勤務グループを追加</h4>
+        <div id="staffing-group-form" hidden>
           <div class="mt-3 grid gap-3">
             <label class="min-w-0">名称<input id="staffing-group-add-name" type="text" class="field-input" value="新規勤務グループ"></label>
             <div class="min-w-0">
@@ -58,7 +58,10 @@
             </div>
             <label class="min-w-0">下限人数<input id="staffing-group-add-min-count" type="number" min="0" max="99" value="1" class="field-input"></label>
             <label class="min-w-0">適用状態<select id="staffing-group-add-active" class="field-input"><option value="true">適用中</option><option value="false">適用停止</option></select></label>
-            <button id="staffing-group-add" type="button" class="button-secondary shrink-0">勤務グループを追加</button>
+            <div class="flex flex-wrap gap-2">
+              <button id="staffing-group-add" type="button" class="button-primary">勤務グループを追加</button>
+              <button id="staffing-group-cancel" type="button" class="button-secondary">キャンセル</button>
+            </div>
           </div>
         </div>
       </aside>
@@ -76,6 +79,11 @@
       <button id="ex-reload" class="button-secondary" hidden>再読込</button>
     </div>
     <fieldset id="ex-fields" disabled class="min-w-0">
+      <h4 class="mt-4 font-semibold">勤務グループの最低人数</h4>
+      <p class="mt-1 text-sm text-slate-600" id="ex-grid-help">青は日付別の変更、― は対象外です。0 は最低人数のみ解除し、無効は所属制限も解除します。空欄・Delete で通常設定に戻ります。Enter で下、Tab で右へ移動します。</p>
+      <p id="ex-error" role="alert" class="field-error"></p>
+      <div id="ex-grid" class="mt-2"></div>
+      <h4 class="mt-4 font-semibold">個別の例外設定・変更一覧</h4>
       <div class="flex flex-wrap items-end gap-3 mt-3">
         <label>日付<input id="ex-date" type="date" class="field-input"></label>
         <label>種別<select id="ex-kind" class="field-input"><option value="shift">勤務区分（人数算入先）</option><option value="group">勤務グループ</option></select></label>
@@ -91,6 +99,5 @@
         <table class="data-table"><thead><tr><th>日付</th><th>種別</th><th>対象</th><th>通常</th><th>変更後</th><th>操作</th></tr></thead><tbody id="ex-list"></tbody></table>
       </div>
     </fieldset>
-    <p id="ex-error" role="alert" class="field-error"></p>
   </section>
 </section>
