@@ -479,7 +479,15 @@
   }
 
   .schedule-daily-count-scroll {
-    @apply overflow-auto;
+    @apply max-h-[65vh] overflow-auto;
+  }
+
+  .schedule-daily-count-table thead th {
+    @apply sticky top-0 z-20;
+  }
+
+  .schedule-daily-count-table thead th:first-child {
+    @apply z-30;
   }
 
   .schedule-daily-count-table {
@@ -495,7 +503,7 @@
   }
 
   .schedule-daily-count-table td {
-    @apply whitespace-nowrap border-b border-r border-slate-200 px-2 py-1 text-center tabular-nums;
+    @apply align-top whitespace-nowrap border-b border-r border-slate-200 px-2 py-1 text-center tabular-nums;
   }
 
   .schedule-daily-count-table tbody th {

@@ -79,6 +79,7 @@ export type DailyShiftCountRow = {
   symbol: string;
   title: string;
   counts: Record<string, number>;
+  names: Record<string, string[]>;
 };
 
 type StaffingGroupRelaxationCandidate = {
@@ -238,7 +239,8 @@ export function buildDailyShiftCounts(
   endDate: string,
   shifts: ShiftType[],
   assignments: Assignment[],
-  externalNightLeaders: PeriodDetail["external_night_leaders"] = []
+  externalNightLeaders: PeriodDetail["external_night_leaders"] = [],
+  employees: Employee[] = []
 ): { columns: DailyShiftCountColumn[]; rows: DailyShiftCountRow[] } {
   const shiftById = new Map(shifts.map((shift) => [shift.id, shift]));
   const columns = datesBetween(startDate, endDate).map((date) => ({
@@ -247,9 +249,12 @@ export function buildDailyShiftCounts(
     className: dateClass(date)
   }));
   const excludedSymbols = new Set(["ア", "明"]);
+  const employeeNames = new Map(employees.map(({ id, name }) => [id, name.trim()]));
+  const leaveSymbols = new Set(["休", "有", "有休", "有給", "公休"]);
+  const namesBySymbol = new Map<string, Record<string, string[]>>();
   const usedSymbols = new Set<string>();
   const countsBySymbol = new Map<string, Record<string, number>>();
-  const increment = (symbol: string, targetDate: string): void => {
+  const increment = (symbol: string, targetDate: string, name?: string): void => {
     if (excludedSymbols.has(symbol)) return;
     const counts =
       countsBySymbol.get(symbol) ||
@@ -257,16 +262,24 @@ export function buildDailyShiftCounts(
     counts[targetDate] = (counts[targetDate] || 0) + 1;
     countsBySymbol.set(symbol, counts);
     usedSymbols.add(symbol);
+    if (name) {
+      const names = namesBySymbol.get(symbol) || {};
+      (names[targetDate] ??= []).push(name);
+      namesBySymbol.set(symbol, names);
+    }
   };
   assignments.forEach((assignment) => {
     const shift = shiftById.get(assignment.shift_type_id);
     if (shift?.category === "POST_NIGHT") return;
-    increment(assignmentShiftSymbol(assignment, shiftById), assignment.target_date);
+    const symbol = assignmentShiftSymbol(assignment, shiftById);
+    const leave = shift?.category === "REST" || shift?.category === "PAID_LEAVE" || leaveSymbols.has(symbol);
+    increment(symbol, assignment.target_date, leave ? undefined : employeeNames.get(assignment.employee_id) || "氏名不明");
   });
   externalNightLeaders.forEach((leader) => {
-    if ((leader.name || "").trim()) increment("ヤ", leader.target_date);
+    const name = leader.name?.trim();
+    if (name) increment("ヤ", leader.target_date, name);
   });
-  const rows: DailyShiftCountRow[] = [];
+  const rows: Omit<DailyShiftCountRow, "names">[] = [];
   const seenSymbols = new Set<string>();
   const sortedShifts = [...shifts].sort((left, right) => {
     const leftOrder = dailyShiftSymbolOrder(left.symbol, shifts);
@@ -318,7 +331,10 @@ export function buildDailyShiftCounts(
           Object.fromEntries(columns.map((column) => [column.target_date, 0]))
       });
     });
-  return { columns, rows };
+  return {
+    columns,
+    rows: rows.map((row) => ({ ...row, names: namesBySymbol.get(row.symbol) || {} }))
+  };
 }
 
 function dailyShiftSymbolOrder(symbol: string, shifts: ShiftType[]): number {
@@ -1389,7 +1405,8 @@ export class ScheduleFeature {
       this.period.end_date,
       this.options.shifts(),
       this.version.assignments,
-      this.period.external_night_leaders || []
+      this.period.external_night_leaders || [],
+      this.options.employees()
     );
     if (!dailyCounts.rows.length) {
       this.renderDailyShiftCountsEmpty("割当がないため日別勤務数を表示できません。");
@@ -1404,7 +1421,12 @@ export class ScheduleFeature {
     const body = dailyCounts.rows
       .map((row) => {
         const cells = dailyCounts.columns
-          .map((column) => `<td>${row.counts[column.target_date] || ""}</td>`)
+          .map(({ target_date }) => {
+            const names = (row.names[target_date] || [])
+              .map((name) => `<span class="block">${escapeHtml(name)}</span>`)
+              .join("");
+            return `<td><strong>${row.counts[target_date] || ""}</strong>${names}</td>`;
+          })
           .join("");
         return `<tr>
           <th title="${escapeHtml(row.title)}">${escapeHtml(row.symbol)}</th>
@@ -1414,7 +1436,7 @@ export class ScheduleFeature {
       .join("");
     byId("schedule-daily-count").innerHTML = `<div class="schedule-daily-count-header">
         <h4 id="schedule-daily-count-title">日別勤務数</h4>
-        <p>選択中の保存版を勤務記号別に集計します。</p>
+        <p>選択中の保存版を勤務記号別に集計します。休み・有給は人数のみ表示します。</p>
       </div>
       <div class="schedule-daily-count-scroll">
         <table class="schedule-daily-count-table">
