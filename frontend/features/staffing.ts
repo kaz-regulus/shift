@@ -23,6 +23,7 @@ export type WeekdayGroupDraft = {
   id: string;
   name: string;
   member_shift_type_ids: string[];
+  floorsByDay?: Record<number, Record<string, string[]>>;
   weekdays: number[];
   min_count: number;
   active: boolean;
@@ -62,7 +63,7 @@ function normalizeGroupName(name: string): string {
   return normalized || defaultGroupName;
 }
 
-function normalizeLegacyGroupName(name: string): string {
+export function normalizeLegacyGroupName(name: string): string {
   return normalizeGroupName(name.replace(weekdayNamePattern, " "));
 }
 
@@ -118,6 +119,9 @@ export function buildStaffingGroupDraftsFromRules(
     }
     group.weekdays = sortedUniqueNumbers([...group.weekdays, rule.weekday]);
     group.source_ids_by_weekday[String(rule.weekday)] = rule.id;
+    if (rule.allowed_floors && Object.keys(rule.allowed_floors).length) {
+      (group.floorsByDay ??= {})[rule.weekday] = structuredClone(rule.allowed_floors);
+    }
   }
 
   return { weekdayGroups, legacyRules };
@@ -185,6 +189,7 @@ export function expandStaffingGroupDraftState(
       items.push({
         id: sourceId || "",
         client_id: sourceId ? undefined : `${group.id}:${weekday}`,
+        ...(group.floorsByDay?.[weekday] && { allowed_floors: group.floorsByDay[weekday] }),
         name: group.name,
         member_shift_type_ids: [...group.member_shift_type_ids],
         scope: "WEEKDAY",
@@ -268,7 +273,16 @@ export class StaffingFeature {
     );
   }
 
+  private setCreating(creating: boolean): void {
+    byId("staffing-group-form").hidden = !creating;
+    byId("staffing-group-detail").hidden = creating;
+    byId("staffing-detail-title").textContent = creating ? "勤務グループを新規作成" : "勤務グループ詳細";
+    byId("staffing-group-new").setAttribute("aria-expanded", String(creating));
+    setInlineError("staffing-group-error", "");
+  }
+
   private resetNewGroupForm(): void {
+    if (document.getElementById("staffing-group-form")) this.setCreating(false);
     this.newGroup = {
       name: defaultGroupName,
       memberShiftTypeIds: [],
@@ -348,23 +362,21 @@ export class StaffingFeature {
     return shift ? shiftTitle(shift) : `不明な勤務 ${shiftId}`;
   }
 
-  private shiftTagList(values: string[], removeAttribute: string): string {
+  private groupTag(label: string, value: string, removeAttribute?: string, title?: string): string {
+    const button = removeAttribute
+      ? `<button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${escapeHtml(value)}" aria-label="${escapeHtml(label)}を削除">×</button>`
+      : "";
+    const tooltip = title ? ` title="${escapeHtml(title)}"` : "";
+    return `<span class="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700"${tooltip}>${escapeHtml(label)}${button}</span>`;
+  }
+
+  private shiftTagList(values: string[], removeAttribute?: string): string {
     if (!values.length) {
       return '<span class="text-sm text-slate-500">未選択</span>';
     }
-    return values
-      .map(
-        (shiftId) =>
-          `<span class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700" title="${escapeHtml(
-            this.shiftTitleById(shiftId)
-          )}">
-            ${escapeHtml(this.shiftLabel(shiftId))}
-            <button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${escapeHtml(
-              shiftId
-            )}" aria-label="${escapeHtml(this.shiftLabel(shiftId))}を削除">×</button>
-          </span>`
-      )
-      .join("");
+    return values.map(id =>
+      this.groupTag(this.shiftLabel(id), id, removeAttribute, this.shiftTitleById(id))
+    ).join("");
   }
 
   private weekdayOptions(selectedWeekdays: number[]): string {
@@ -376,21 +388,13 @@ export class StaffingFeature {
       .join("");
   }
 
-  private weekdayTagList(values: number[], removeAttribute: string): string {
+  private weekdayTagList(values: number[], removeAttribute?: string): string {
     if (!values.length) {
       return '<span class="text-sm text-slate-500">未選択</span>';
     }
-    return sortedUniqueNumbers(values)
-      .map(
-        (weekday) =>
-          `<span class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700">
-            ${weekdayLabel(weekday)}
-            <button type="button" class="text-slate-500 hover:text-red-700" ${removeAttribute}="${weekday}" aria-label="${weekdayLabel(
-              weekday
-            )}を削除">×</button>
-          </span>`
-      )
-      .join("");
+    return sortedUniqueNumbers(values).map(day =>
+      this.groupTag(weekdayLabel(day), String(day), removeAttribute)
+    ).join("");
   }
 
   private renderNewGroupForm(): void {
@@ -510,8 +514,8 @@ export class StaffingFeature {
     ];
     if (!detail) {
       fields[0] = `<span data-group-name>${escapeHtml(group.name)}</span>`;
-      fields[1] = escapeHtml(group.member_shift_type_ids.map((id) => this.shiftLabel(id)).join("、") || "未選択");
-      fields[2] = group.weekdays.map(weekdayLabel).join("、") || "未選択";
+      fields[1] = `<div class="flex flex-wrap gap-1">${this.shiftTagList(group.member_shift_type_ids)}</div>`;
+      fields[2] = `<div class="flex flex-wrap gap-1">${this.weekdayTagList(group.weekdays)}</div>`;
     }
     const labels = ["名称", "対象勤務", "曜日", "下限人数", "適用状態"];
     return fields.map((field, index) => detail
@@ -519,10 +523,37 @@ export class StaffingFeature {
       : `<td>${field}</td>`).join("");
   }
 
+  private floorEditor(group: WeekdayGroupDraft): string {
+    if (!group.weekdays.length || !group.member_shift_type_ids.length) return "";
+    const options = [
+      ["", "制限なし"], ["3F", "3階"], ["4F", "4階"], ["COMMON", "共通"],
+      ["3F,COMMON", "3階・共通"], ["4F,COMMON", "4階・共通"], ["3F,4F", "3階・4階"]
+    ];
+    return `<section class="mt-3 border-t pt-3">
+      <h4 class="font-semibold">自動配置の所属</h4>
+      <p class="my-2 text-xs text-slate-600">曜日を開いて勤務ごとに選択します。所属は他階応援より優先し、明示した勤務希望は維持します。複数のグループに該当する場合は、すべての条件を満たす職員が対象です。</p>
+      ${group.weekdays.map(day => {
+        const rules = group.floorsByDay?.[day] ?? {};
+        const count = Object.keys(rules).length;
+        return `<details class="border-t py-2">
+          <summary class="cursor-pointer">${weekdays[day]}曜日 <span class="text-xs text-slate-600" data-floor-summary>${count ? count + "区分を制限" : "制限なし"}</span></summary>
+          ${group.member_shift_type_ids.map(sid => {
+            const label = escapeHtml(this.shiftLabel(sid));
+            const value = [...(rules[sid] ?? [])].sort().join(",");
+            return `<label class="mt-2 flex items-center justify-between gap-2">
+              <span class="break-all">${label}</span>
+              <select class="field-input" style="width: 9rem" aria-label="${weekdays[day]}曜 ${label}の所属"
+                data-floor-day="${day}" data-floor-shift="${escapeHtml(sid)}">
+                ${options.map(([key, text]) => `<option value="${key}" ${key === value ? "selected" : ""}>${text}</option>`).join("")}
+              </select></label>`;
+          }).join("")}</details>`;
+      }).join("")}</section>`;
+  }
+
   private renderGroupDetail(group?: WeekdayGroupDraft): void {
     const detail = byId("staffing-group-detail");
     detail.innerHTML = group
-      ? `<div data-staffing-group-id="${escapeHtml(group.id)}">${this.groupFields(group, true)}</div>`
+      ? `<div data-staffing-group-id="${escapeHtml(group.id)}">${this.groupFields(group, true)}${this.floorEditor(group)}</div>`
       : "勤務グループを選択してください。";
     this.bindGroupRows(detail);
   }
@@ -550,6 +581,23 @@ export class StaffingFeature {
   private bindGroupRows(container: HTMLElement): void {
     container.querySelectorAll<HTMLElement>("[data-staffing-group-id]").forEach((row) => {
         const id = row.dataset.staffingGroupId || "";
+        row.querySelectorAll<HTMLSelectElement>("[data-floor-day]").forEach(input => {
+          input.addEventListener("change", () => {
+            const day = Number(input.dataset.floorDay);
+            const sid = input.dataset.floorShift!;
+            this.groupStore?.mutate(state => {
+              const group = this.findGroup(state, id);
+              if (!group) return;
+              const rules = ((group.floorsByDay ??= {})[day] ??= {});
+              if (input.value) rules[sid] = input.value.split(",");
+              else delete rules[sid];
+              const count = Object.keys(rules).length;
+              input.closest("details")!.querySelector("[data-floor-summary]")!.textContent =
+                count ? count + "区分を制限" : "制限なし";
+            }, false);
+            this.updateGroupStatus();
+          });
+        });
         const select = () => {
           if (!row.isConnected || id === this.selectedGroupId || !this.groupStore) return;
           this.selectedGroupId = id;
@@ -557,10 +605,23 @@ export class StaffingFeature {
           row.classList.add("is-current");
           this.renderGroupDetail(this.findGroup(this.groupStore.value, id));
         };
-        row.addEventListener("focusin", select);
+        // Focusing a row by tab or mouse must not discard a draft before click.
+        row.addEventListener("focusin", () => {
+          if (byId("staffing-group-form").hidden) select();
+        });
+        row.addEventListener("click", event => {
+          if (byId("staffing-group-form").hidden) return;
+          if (this.hasPendingNewGroupForm() &&
+              !window.confirm("入力中の新規グループを破棄して一覧に戻りますか？")) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+          this.resetNewGroupForm();
+        }, true);
         row.addEventListener("click", select);
         row.addEventListener("input", (event) => {
-          select();
+          if (byId("staffing-group-form").hidden) select();
           const input = event.target as HTMLInputElement;
           const field = input.dataset.groupField;
           if (field !== "name" && field !== "min_count") return;
@@ -587,6 +648,7 @@ export class StaffingFeature {
               minCount: source.min_count,
               active: source.active
             });
+            if (source.floorsByDay) copy.floorsByDay = structuredClone(source.floorsByDay);
             this.selectedGroupId = copy.id;
             state.weekdayGroups.splice(state.weekdayGroups.indexOf(source) + 1, 0, copy);
           });
@@ -637,6 +699,7 @@ export class StaffingFeature {
             this.groupStore?.mutate((state) => {
               const group = this.findGroup(state, id);
               if (group) {
+                for (const day of Object.values(group.floorsByDay ?? {})) delete day[shiftId];
                 group.member_shift_type_ids = group.member_shift_type_ids.filter(
                   (item) => item !== shiftId
                 );
@@ -763,6 +826,9 @@ export class StaffingFeature {
 
   private bindActions(): void {
     const requiredIds = [
+      "staffing-group-new",
+      "staffing-group-cancel",
+      "staffing-group-form",
       "staffing-group-add-name",
       "staffing-group-add",
       "staffing-group-add-min-count",
@@ -779,6 +845,16 @@ export class StaffingFeature {
       console.warn("Staffing group add form is not available; skipping action binding.");
       return;
     }
+    byId("staffing-group-new").addEventListener("click", () => {
+      this.setCreating(true);
+      const name = byId<HTMLInputElement>("staffing-group-add-name");
+      name.focus();
+      name.select();
+    });
+    byId("staffing-group-cancel").addEventListener("click", () => {
+      this.resetNewGroupForm();
+      byId("staffing-group-new").focus();
+    });
     byId("staffing-group-add").addEventListener("click", () => this.addGroupRulesFromForm());
     byId<HTMLInputElement>("staffing-group-add-name").addEventListener("input", (event) => {
       this.newGroup.name = (event.currentTarget as HTMLInputElement).value;
@@ -849,11 +925,26 @@ export class StaffingFeature {
     }
     setInlineError("staffing-group-error", "");
     const groups = buildStaffingGroupDraftsFromForm(this.newGroup);
+    if (!this.filteredGroups(groups).length) {
+      const filters = this.filters();
+      const group = groups[0];
+      if (!group.member_shift_type_ids.includes(filters.staffingShift)) {
+        byId<HTMLSelectElement>("staffing-shift-filter").value = "";
+      }
+      if (!group.weekdays.includes(Number(filters.staffingWeekday))) {
+        byId<HTMLSelectElement>("staffing-weekday-filter").value = "";
+      }
+      if (String(group.active) !== filters.staffingActive) {
+        byId<HTMLSelectElement>("staffing-active-filter").value = "";
+      }
+      persistUi({ filters: { ...this.filters() } });
+    }
     this.selectedGroupId = groups[0].id;
     this.groupStore?.mutate((state) => {
       state.weekdayGroups.push(...groups);
     });
     this.resetNewGroupForm();
+    byId("staffing-group-detail").querySelector<HTMLInputElement>("[data-group-field='name']")?.focus();
   }
 
   public hasPending(): boolean {

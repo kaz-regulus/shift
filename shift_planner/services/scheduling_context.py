@@ -85,6 +85,7 @@ class SchedulingContext:
     # without changing the underlying requests or employee defaults.
     part_replacement_exclusions: set[tuple[str, date]] = field(default_factory=set)
     staffing_exceptions: dict[tuple[date, str], int | None] = field(default_factory=dict)
+    group_floors: dict[tuple[date, str], set[str]] = field(default_factory=dict)
 
     @property
     def shifts_by_id(self) -> dict[str, ShiftType]:
@@ -782,13 +783,23 @@ def load_context(
         for row in exceptions if row.shift_type_id
     }
     group_counts = {
-        (row.group_rule_id, row.target_date): row.count or 0
+        (row.group_rule_id, row.target_date): row.count
         for row in exceptions if row.group_rule_id
     }
     staffing_groups = [
-        replace(group, min_count=group_counts.get((group.rule_id, group.target_date), group.min_count))
+        replace(group, min_count=group_counts.get((group.rule_id, group.target_date), group.min_count) or 0)
         for group in staffing_groups
     ]
+    # Apply all matching groups, even when a diagnostic probe relaxes the headcount.
+    by_rule = {rule.id: rule.allowed_floors or {} for rule in group_rule_rows}
+    group_floors: dict[tuple[date, str], set[str]] = {}
+    for group in staffing_groups:
+        if group_counts.get((group.rule_id, group.target_date), group.min_count) is None:
+            continue
+        for sid, floors in by_rule[group.rule_id].items():
+            if sid in group.member_shift_type_ids:
+                key = (group.target_date, sid)
+                group_floors.setdefault(key, set(floors)).intersection_update(floors)
     original_groups = staffing_groups
     if staffing_group_relaxations:
         staffing_groups = [
@@ -986,6 +997,9 @@ def load_context(
             for (target_date, shift_id), count in staffing.items()
         ),
         "staffing_groups": sorted(item.to_fingerprint() for item in staffing_groups),
+        **({"group_floors": sorted((day.isoformat(), sid, sorted(floors))
+                                    for (day, sid), floors in group_floors.items())}
+           if group_floors else {}),
         "shift_bans": sorted(shift_bans),
         "shift_allow_lists": sorted(shift_allow_lists),
         "category_bans": sorted(
@@ -1092,6 +1106,7 @@ def load_context(
         staffing=staffing,
         staffing_exceptions=staffing_exceptions,
         staffing_groups=staffing_groups,
+        group_floors=group_floors,
         part_patterns=part_patterns,
         part_weekly_defaults=part_weekly_defaults,
         part_nth_weekday_defaults=part_nth_weekday_defaults,

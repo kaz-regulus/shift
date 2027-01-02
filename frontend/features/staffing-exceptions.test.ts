@@ -164,3 +164,58 @@ it("固定超過は表の下だけに表示し、他の警告と旧版の表示�
   expect(byId("staffing-warnings").hidden).toBe(true);
   expect(byId("version-review").textContent).toContain(fixed.message);
 });
+
+it("曜日別ルールを一行にまとめ、適用日のみ編集して0名と無効を区別する", async () => {
+  const { api, feature, changePeriod } = setup();
+  const groups = ["金", "土"].map((day, i) => ({
+    id: day, label: "早出 " + day + "曜", normal: "最低2名", min_count: 2,
+    scope: "WEEKDAY", members: { e: "早" }, dates: [i ? "2026-10-17" : period.start_date]
+  }));
+  const off = { target_date: "2026-10-17", group_rule_id: "土", shift_type_id: null, count: null };
+  const shift = { target_date: period.end_date, group_rule_id: null, shift_type_id: "s", count: 1 };
+  const result = { ...data, items: [off, shift], choices: { ...data.choices, groups: [
+    ...groups, { ...groups[0], id: "late", label: "遅出", members: { l: "遅" } }
+  ] }};
+  api.mockResolvedValue(result);
+  await feature.load();
+  const rows = () => document.querySelectorAll<HTMLTableRowElement>("#ex-grid tbody tr");
+  const inputs = () => document.querySelectorAll<HTMLInputElement>("#ex-grid input");
+  expect(rows()).toHaveLength(2);
+  expect(rows()[0].cells).toHaveLength(32);
+  expect(rows()[0].cells[3].textContent).toBe("―");
+  expect(inputs()).toHaveLength(3);
+  expect(inputs()[0].placeholder).toBe("2");
+  expect(inputs()[1].value).toBe("無効");
+  const enter = (index: number, value: string) => {
+    const cell = inputs()[index];
+    cell.value = value;
+    cell.dispatchEvent(new Event("input"));
+  };
+  enter(0, "3");
+  inputs()[0].dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+  expect(document.activeElement).toBe(inputs()[2]);
+  enter(2, "0");
+  expect(byId("ex-dirty").textContent).toBe("未保存 2");
+  expect(inputs()[2].classList.contains("overridden")).toBe(true);
+  enter(0, "10000");
+  expect(inputs()[0].value).toBe("3");
+  expect(byId("ex-error").textContent).toContain("9999");
+  const friday = { ...off, target_date: period.start_date, group_rule_id: "金", count: 3 };
+  const zero = { ...friday, group_rule_id: "late", count: 0 };
+  api.mockResolvedValue({ ...result, items: [off, shift, friday, zero] });
+  expect(await feature.savePending()).toBe(true);
+  const items = JSON.parse(String(api.mock.calls.at(-1)![1]?.body)).items;
+  expect(items).toHaveLength(4);
+  expect(items).toEqual(expect.arrayContaining([off, shift, friday, zero]));
+  await feature.load();
+  expect(inputs()[2].value).toBe("0");
+  inputs()[0].dispatchEvent(new KeyboardEvent("keydown", {key: "Delete"}));
+  enter(1, "");
+  expect(byId("ex-dirty").textContent).toBe("未保存 2");
+  byId("ex-reset").click();
+  expect(inputs()[0].value).toBe("3");
+  expect(inputs()[1].value).toBe("無効");
+  enter(0, "4");
+  changePeriod("b");
+  expect(await feature.savePending()).toBe(false);
+});

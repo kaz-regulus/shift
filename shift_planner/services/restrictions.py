@@ -271,6 +271,17 @@ def shift_restriction_reasons(
                     suggestion="職員詳細の「ヤ」を確認してください。",
                 )
             )
+    floors = getattr(context, "group_floors", {}).get((target_date, shift.id))
+    if not ignore_floor_restriction and floors is not None and employee.primary_floor.value not in floors:
+        reasons.append(
+            ShiftRestrictionReason(
+                code="GROUP_FLOOR_NOT_ALLOWED",
+                restriction_type="勤務グループの所属",
+                reason=f"「{shift.symbol}」の自動配置対象に所属が含まれていません",
+                suggestion="勤務グループ詳細の自動配置の所属を確認してください。",
+                overridable_by_request=True,
+            )
+        )
     if not ignore_floor_restriction and not is_floor_allowed(
         employee, shift, phase=phase, request_mode=request_mode
     ):

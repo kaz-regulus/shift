@@ -133,6 +133,7 @@ def test_database_constraints(client, simple_period, setup_rows):
     save(client, url, [shift, group])
     for item in [shift, group, dict(shift, shift_type_id=None),
                  dict(group, shift_type_id=shift["shift_type_id"]),
+                 dict(shift, count=0, target_date="2026-07-17"),
                  dict(shift, count=10000, target_date="2026-07-17")]:
         session = get_session()
         session.add(StaffingException(period_id=simple_period, **dict(
@@ -183,3 +184,57 @@ def test_zip_round_trip(app, client, tmp_path, simple_period, setup_rows):
     assert other.get(path).json == version
     with app2.app_context():
         assert validate_version(version_id) == []
+
+
+def test_zero_group_keeps_floor_and_disabled_removes_it(app, client, simple_period, setup_rows):
+    from shift_planner.services.scheduling_context import load_context
+    from shift_planner.services.solver import solve_context
+    from shift_planner.services.validator import validate_assignment_map
+
+    url, shift, group = setup_rows
+    sid = shift["shift_type_id"]
+    gid = group["group_rule_id"]
+    with app.app_context():
+        session = get_session()
+        session.get(StaffingGroupRule, gid).allowed_floors = {sid: ["3F", "COMMON"]}
+        session.commit()
+    items = [dict(group, count=0), dict(group, target_date="2026-07-23"),
+             dict(group, target_date="2026-07-30", count=1)]
+    assert save(client, url, items)["items"] == items
+    assert client.get(url).json["items"] == items
+    with app.app_context():
+        ctx = load_context(get_session(), simple_period)
+        days = [date(2026, 7, d) for d in (16, 23, 30)]
+        mins = {g.target_date: g.min_count for g in ctx.staffing_groups if g.rule_id == gid}
+        assert [mins[d] for d in days] == [0, 0, 1]
+        assert [(d, sid) in ctx.group_floors for d in days] == [True, False, True]
+        result = solve_context(ctx, phase=1, time_limit_seconds=10, optimize=False)
+        assert result.assignments, result.message
+        assert validate_assignment_map(ctx, result.assignments)[0] == []
+    save(client, url, [])
+    with app.app_context():
+        ctx = load_context(get_session(), simple_period)
+        assert all(g.min_count == 1 for g in ctx.staffing_groups if g.rule_id == gid)
+
+
+def test_group_zero_upgrade_preserves_existing_rows(app, client, setup_rows):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    from shift_planner.db import get_engine
+
+    url, shift, group = setup_rows
+    save(client, url, [group, shift])
+    with app.app_context():
+        config = Config()
+        config.set_main_option("script_location", str(Path(app.root_path) / "migrations"))
+        with get_engine().begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0022_group_floors")
+            command.upgrade(config, "head")
+            assert not connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+    assert client.get(url).json["items"] == [group, shift]
+    zero = dict(group, count=0)
+    assert save(client, url, [zero, shift])["items"] == [zero, shift]
