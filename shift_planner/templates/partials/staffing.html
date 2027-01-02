@@ -79,6 +79,11 @@
       <button id="ex-reload" class="button-secondary" hidden>再読込</button>
     </div>
     <fieldset id="ex-fields" disabled class="min-w-0">
+      <h4 class="mt-4 font-semibold">勤務グループの最低人数</h4>
+      <p class="mt-1 text-sm text-slate-600" id="ex-grid-help">青は日付別の変更、― は対象外です。0 は最低人数のみ解除し、無効は所属制限も解除します。空欄・Delete で通常設定に戻ります。Enter で下、Tab で右へ移動します。</p>
+      <p id="ex-error" role="alert" class="field-error"></p>
+      <div id="ex-grid" class="mt-2"></div>
+      <h4 class="mt-4 font-semibold">個別の例外設定・変更一覧</h4>
       <div class="flex flex-wrap items-end gap-3 mt-3">
         <label>日付<input id="ex-date" type="date" class="field-input"></label>
         <label>種別<select id="ex-kind" class="field-input"><option value="shift">勤務区分（人数算入先）</option><option value="group">勤務グループ</option></select></label>
@@ -94,6 +99,5 @@
         <table class="data-table"><thead><tr><th>日付</th><th>種別</th><th>対象</th><th>通常</th><th>変更後</th><th>操作</th></tr></thead><tbody id="ex-list"></tbody></table>
       </div>
     </fieldset>
-    <p id="ex-error" role="alert" class="field-error"></p>
   </section>
 </section>

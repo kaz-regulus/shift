@@ -783,18 +783,18 @@ def load_context(
         for row in exceptions if row.shift_type_id
     }
     group_counts = {
-        (row.group_rule_id, row.target_date): row.count or 0
+        (row.group_rule_id, row.target_date): row.count
         for row in exceptions if row.group_rule_id
     }
     staffing_groups = [
-        replace(group, min_count=group_counts.get((group.rule_id, group.target_date), group.min_count))
+        replace(group, min_count=group_counts.get((group.rule_id, group.target_date), group.min_count) or 0)
         for group in staffing_groups
     ]
     # Apply all matching groups, even when a diagnostic probe relaxes the headcount.
     by_rule = {rule.id: rule.allowed_floors or {} for rule in group_rule_rows}
     group_floors: dict[tuple[date, str], set[str]] = {}
     for group in staffing_groups:
-        if (group.rule_id, group.target_date) in group_counts and group.min_count == 0:
+        if group_counts.get((group.rule_id, group.target_date), group.min_count) is None:
             continue
         for sid, floors in by_rule[group.rule_id].items():
             if sid in group.member_shift_type_ids:

@@ -63,7 +63,7 @@ function normalizeGroupName(name: string): string {
   return normalized || defaultGroupName;
 }
 
-function normalizeLegacyGroupName(name: string): string {
+export function normalizeLegacyGroupName(name: string): string {
   return normalizeGroupName(name.replace(weekdayNamePattern, " "));
 }
 

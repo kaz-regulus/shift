@@ -565,7 +565,10 @@ class StaffingException(Base):
 
     __table_args__ = (
         CheckConstraint("(shift_type_id IS NULL) <> (group_rule_id IS NULL)"),
-        CheckConstraint("count IS NULL OR (typeof(count) = 'integer' AND count BETWEEN 1 AND 9999)"),
+        CheckConstraint(
+            "count IS NULL OR (typeof(count) = 'integer' AND "
+            "(count BETWEEN 1 AND 9999 OR (group_rule_id IS NOT NULL AND count = 0)))"
+        ),
         UniqueConstraint("period_id", "target_date", "shift_type_id"),
         UniqueConstraint("period_id", "target_date", "group_rule_id"),
     )

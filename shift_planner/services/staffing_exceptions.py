@@ -44,11 +44,15 @@ def _choices(session: Session, period: SchedulePeriod) -> dict:
     groups, _ = resolve_staffing_group_rules(
         rules, date_range(period.start_date, period.end_date), shifts
     )
+    rules_by_id = {rule.id: rule for rule in rules}
+    symbols = {s.id: s.symbol for s in shifts}
     by_id = {}
     for group in groups:
         option = by_id.setdefault(group.rule_id, {
             "id": group.rule_id, "label": group.name,
             "normal": f"最低{group.min_count}名", "dates": [],
+            "min_count": group.min_count, "scope": rules_by_id[group.rule_id].scope.value,
+            "members": {sid: symbols[sid] for sid in group.member_shift_type_ids},
         })
         option["dates"].append(group.target_date.isoformat())
     return {"shifts": options, "groups": list(by_id.values())}
@@ -98,8 +102,9 @@ def replace_items(session: Session, period: SchedulePeriod, items: list, choices
             raise ValueError(f"{raw}：使用可能な人数算入先ではありません。再設定または削除してください")
         if group is not None and raw not in groups.get(group, ()):
             raise ValueError(f"{raw}：グループが未登録・使用停止または適用日外です。再設定または削除してください")
-        if count is not None and (type(count) is not int or not 1 <= count <= 9999):
-            raise ValueError(f"{raw}：人数は1～9999の整数で指定し、0人の場合は無効を選択してください")
+        minimum = 0 if group is not None else 1
+        if count is not None and (type(count) is not int or not minimum <= count <= 9999):
+            raise ValueError(f"{raw}：人数は{minimum}～9999の整数で指定してください")
         key = (day, shift, group)
         if key in seen:
             raise ValueError(f"{raw}：同一対象が重複しています。既存行を編集してください")
